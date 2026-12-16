@@ -5,7 +5,7 @@
 ## 代码
 
 - 项目：`/Users/bbben/orca/workspaces/open-webui-mcp`
-- commit：见 `git log`（初始 `eb771f6`）
+- commit：见 `git log`（初始提交）
 - 测试：`.venv/bin/python -m pytest -q` → 29 passed
 
 ## 部署（mint）
