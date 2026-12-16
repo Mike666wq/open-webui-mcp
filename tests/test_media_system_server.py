@@ -256,14 +256,22 @@ def test_server_auth_and_tools_list():
             "get_services_status",
             "service_control",
             "get_retrieval_config",
+            "search_everywhere",
+            "capture",
+            "capture_url",
+            "capture_audio",
+            "list_recent",
+            "get_overview",
         }
         assert names == expected
         # every tool carries a description, and no public schema asks for a local filesystem path
         forbidden = {"path", "local_path", "file_path", "audio_path", "source_path"}
         for t in listed:
             assert t.get("description"), t["name"]
-            props = set((t.get("inputSchema") or {}).get("properties", {}))
-            assert not (props & forbidden), (t["name"], props & forbidden)
+            props = (t.get("inputSchema") or {}).get("properties", {})
+            assert not (set(props) & forbidden), (t["name"], set(props) & forbidden)
+            for pname, schema in props.items():
+                assert schema.get("description"), (t["name"], pname)
         by_name = {t["name"]: t for t in listed}
         for name in ("upload_file_to_knowledge", "transcribe", "upload_file"):
             props = by_name[name]["inputSchema"]["properties"]

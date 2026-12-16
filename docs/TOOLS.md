@@ -1,4 +1,4 @@
-# 工具参考（43 个）
+# 工具参考（49 个）
 
 所有工具通过 MCP `tools/call` 调用，返回单个 JSON 对象（FastMCP 会包成 `content[0].text`，同时在
 `structuredContent` 给出同一对象）。经 hub 调用时工具名带前缀 `openwebui__`（如 `openwebui__search_knowledge`）；
@@ -474,8 +474,9 @@ pages, page, content_url}`。
 | `limit` | int | `50` | 上限 200 |
 | `page` | int | `1` | 页码（传给 open-webui） |
 
-返回：`items[]`（`id` / `title` / `preview` / `preview_truncated` / `is_pinned` / `folder_id` /
+返回：`items[]`（`id` / `title` / `preview` / `preview_truncated` / `tags[]` / `is_pinned` / `folder_id` /
 `write_access` / `created_at` / `updated_at` / `url`）、`count`、`page`。
+（open-webui 的列表接口不返回笔记标签，`tags` 通常为空；`capture` 建的笔记把标签放在 `meta.tags` 里，`get_note` 会从标签接口补齐。）
 
 ### `get_note`
 取完整笔记。
@@ -484,7 +485,8 @@ pages, page, content_url}`。
 | --- | --- | --- |
 | `note_id` | string | 是 |
 
-返回：`{id, title, content_md, data, meta, folder_id, is_pinned, write_access, created_at, updated_at, url}`。
+返回：`{id, title, content_md, data, meta, tags[], folder_id, is_pinned, write_access, created_at, updated_at, url}`。
+`tags` 通过 `GET /api/v1/notes/{id}/tags` 补齐（该接口失败时退回笔记自带值）。
 
 ### `create_note`
 新建 markdown 笔记。
@@ -625,6 +627,153 @@ embedding / ASR 按需服务的状态（运行地址、加载状态、空闲倒�
 
 ---
 
+## 综合搜索 / 一键入库 / 最近动态（6）
+
+这一组让「当笔记用」顺手：一条 `search_everywhere` 同时查笔记、知识库、录音；`capture*` 一句话入库
+（文本 / 网页 / 语音转写），`list_recent` 看「最近记了什么」，`get_overview` 看全局总览。
+全部纯远程：只吃 id / 文本 / URL / 内联 base64，没有 `path` 参数。
+
+### `search_everywhere`
+并行搜索 笔记 + 知识库 + 录音，统一返回。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `query` | string | — | 必填，非空 |
+| `top_k` | int | `5` | 1–50，合并后的总条数上限 |
+| `max_per_source` | int? | `null` | 单个来源最多几条（1–50）；`null` = `top_k`（且不超过 `top_k`） |
+| `sources` | string | `"all"` | `all` 或逗号/竖线分隔的 `notes` / `knowledge` / `recordings`（如 `"notes"`、`"notes,knowledge"`） |
+| `knowledge_ids` | string[]? | `null` | 只搜这些知识库（`knowledge` 来源有效；省略 = 全部知识库） |
+| `include_snippets` | bool | `true` | `false` 时结果里不含 `snippet` 字段（省 token） |
+
+返回：
+
+- `results[]`：统一样式，按来源轮询交错排序后截到 `top_k`
+  - `kind`：`"note"` | `"knowledge_chunk"` | `"recording"`
+  - 公共字段：`id`、`title`、`snippet`（`include_snippets=false` 时省略）、`url`
+  - `note`：`tags[]`、`created_at`、`updated_at`；`id` = note id，`url` = `/notes/<id>`
+  - `knowledge_chunk`：`score`（语义结果 0–1，关键词结果 `null`）、`via`（`semantic` / `keyword`）、
+    `knowledge_id`、`file_id`、`filename`、`content_url`；语义结果另有 `chunk_start_index` / `chunk_char_length`，
+    关键词结果另有 `line_number` / `char_offset` / `match` / `page`；`id` = `metadata._chunk_hash`（语义）或 `kw:<file_id>:<char_offset>`（关键词）
+  - `recording`：`state`、`note_id`、`note_url?`、`created_at`、`updated_at`；`url` = `/notes/recordings?id=<id>`
+- `query`、`top_k`、`max_per_source`、`sources_requested[]`、`count`
+- `source_status`：每个来源的 `{ms, count, [total], [error], [detail]}`；某来源失败只在 `error` 里注明，不影响其余来源。
+  `knowledge.detail` 里分别有 `semantic` / `keyword` 的 `{ms, count, [error], [timed_out]}` 和 `keyword.files`。
+
+各来源怎么查：
+
+- **notes**：`GET /api/v1/notes/search?query=...`（服务端关键词，全部词都要命中）；snippet 从笔记正文里截取。
+- **knowledge**：先语义检索 `POST /api/v1/retrieval/query/collection`（`k = max_per_source`，覆盖所选知识库）；
+  再对语义命中的文件（最多 10 个）做一次关键词 grep（多词查询按 `|` 正则），合并去重
+  （关键词命中的 `char_offset` 落在语义 chunk 的 `[start, start+len)` 内则丢弃）。关键词这一步限时 20s，
+  超时只在 `detail.keyword` 标 `timed_out=true`。
+  *为什么不全库 grep*：全量扫描 260+ 文件冷启动约 150s（抽取缓存只保留 96 个文件，会来回抖动），
+  所以默认只扫语义命中的文件（实测 0.1–0.2s）。需要全库精确 grep 用 `grep_knowledge` / `search_knowledge(mode="keyword")`。
+  语义检索耗时取决于 open-webui 的 embedding 服务（实测 30–60s 波动），与 `search_knowledge` 同一路径。
+- **recordings**：`GET /api/v1/recordings/`，按标题匹配（最多 30 条），并取关联转写笔记（有 `note_id` 的）匹配正文；
+  单条笔记取不到不影响其余。
+
+```json
+{"query": "三次握手为什么三次", "top_k": 5}
+{"query": "三次握手", "sources": "notes", "top_k": 10}
+{"query": "三次握手", "sources": "notes,knowledge", "knowledge_ids": ["<kb>"], "max_per_source": 3}
+```
+
+### `capture`
+一句话入库：把一段文本存成笔记或知识库文件。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `text` | string | — | 必填，非空 |
+| `title` | string? | `null` | note：省略时取首个非空行（去 `#`，最多 30 字）；knowledge：给了就作为文件名 `<title>.md`（非法字符清理），省略则 `text-<8位hex>.md` |
+| `target` | string | `"note"` | `note` 或 `knowledge` |
+| `knowledge_id` | string? | `null` | `target="knowledge"` 时必填 |
+| `directory_id` | string? | `null` | knowledge 目标目录；`null` = 根 |
+| `tags` | string[] \| string? | `null` | 列表或逗号/竖线分隔字符串。`target="note"`：写入 `note.meta.tags` 且逐個调用 `POST /api/v1/notes/{id}/tags` 成为真实笔记标签；`target="knowledge"`：open-webui 文件无标签字段 → 忽略，返回 `tags_supported=false` + `tags_note` |
+| `source` | string? | `null` | 来源标记（如 `chat` / `alma` / URL）；note 存进 `meta.source`，knowledge 只在返回里回显 |
+| `wait_seconds` | int | `30` | `target="knowledge"` 时轮询等索引完成的秒数；`0` = 不等 |
+
+返回：
+
+- `target="note"`：`{target:"note", id, note_id, title, url, tags[], tags_requested[], meta:{tags?,source?,source_url?}, created_at, updated_at, [tag_errors[]], [source]}`；
+  单个标签添加失败不失败整体，记进 `tag_errors`。
+- `target="knowledge"`：`{target:"knowledge", id, file_id, knowledge_id, title, filename, directory_id, indexed, state, url（知识库链接）, content_url, tags:[], tags_requested[], tags_supported:false, [tags_note], [source]}`。
+
+```json
+{"text": "会议记录：...", "target": "note", "tags": "会议,2026"}
+{"text": "知识点……", "title": "alma_test", "target": "knowledge", "knowledge_id": "<kb>"}
+```
+
+### `capture_url`
+抓网页正文并入库（复用 open-webui 的 SSRF-safe URL loader：`POST /api/v1/retrieval/process/url?process=false`，不建向量 collection）。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `url` | string | — | 必填，`http://` 或 `https://` |
+| `title` | string? | `null` | 同 `capture`；省略时由正文首行推标题 |
+| `target` | string | `"note"` | `note` 或 `knowledge` |
+| `knowledge_id` | string? | `null` | `target="knowledge"` 时必填 |
+| `directory_id` | string? | `null` | knowledge 目标目录；`null` = 根 |
+| `tags` | string[] \| string? | `null` | 同 `capture` |
+| `source` | string? | `"url"` | 写入 `meta.source` |
+| `wait_seconds` | int | `30` | knowledge 索引等待秒数 |
+
+返回：同 `capture`，外加 `fetch_type`（`web` / `file` / `image`…）与 `source_url`。
+抓不到正文时报错 `could not extract text from <url>`（若 open-webui 已把非网页 URL 存成文件，会附上 file id 提示改用 `read_file_content`）。
+实测网页抓取可能较慢（`example.com` 约 60s），受 open-webui web loader 影响。
+
+### `capture_audio`
+语音转写并入库一步完成（先 `transcribe`，再把转写文本按 `capture` 存成笔记/知识库文件）。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `content_base64` | string | — | 必填；音频字节内联 base64（容忍 `data:audio/...;base64,` 前缀、换行、缺 `=`） |
+| `title` | string? | `null` | 标题/文件名；省略时取转写正文首行 |
+| `target` | string | `"note"` | `note` 或 `knowledge` |
+| `knowledge_id` | string? | `null` | `target="knowledge"` 时必填 |
+| `directory_id` | string? | `null` | knowledge 目标目录；`null` = 根 |
+| `tags` | string[] \| string? | `null` | 同 `capture` |
+| `source` | string? | `null` | 来源标记（如 `voice` / `meeting`） |
+| `filename` | string? | `null` | 音频文件名（带扩展名，决定 MIME）；默认 `audio.wav` |
+| `language` | string? | `null` | 语言提示（如 `zh`）；省略自动 |
+| `timeout_seconds` | int? | `null` | STT 客户端超时秒数；默认取 `OPENWEBUI_TRANSCRIBE_TIMEOUT`（240） |
+| `wait_seconds` | int | `30` | knowledge 索引等待秒数 |
+
+返回：同 `capture` 的结果，外加 `transcription`（完整转写文本）与 `audio`（`{filename, size, language, timeout_seconds}`）。
+转写为空文本时报错。
+
+```json
+{"content_base64": "UklGR...", "filename": "memo.wav", "language": "zh", "target": "note", "tags": ["语音"]}
+```
+
+### `list_recent`
+最近更新的笔记、知识库文件、录音，按时间倒序合并。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `limit` | int | `20` | 1–100，合并后总条数上限 |
+| `kinds` | string | `"note\|knowledge_file\|recording"` | 逗号/竖线分隔：`note` / `knowledge_file` / `recording`；也接受 `all` |
+
+返回：`{limit, kinds[], count, items[], per_kind:{...}, [errors]}`。每条：
+- `note`：`id` / `title` / `preview`（120 字）/ `url` / `tags[]` / `created_at` / `updated_at`
+- `knowledge_file`：`id` / `file_id` / `title` / `filename` / `knowledge_id` / `knowledge_name` / `url`（知识库页）/ `content_url` / `created_at` / `updated_at`
+- `recording`：`id` / `title` / `state` / `duration` / `url` / `note_id` / `note_url?` / `created_at` / `updated_at`
+
+时间戳按 `updated_at`（缺则 `created_at`）倒序；open-webui 某些笔记的 `updated_at` 是纳秒（19 位），
+排序时已归一化到秒，返回里保留原值。每个知识库各取按 `updated_at desc` 的最新 `limit` 条再合并。
+
+### `get_overview`
+一次调用看全局总览。
+
+无参数。返回：
+- `knowledge`：`{count, total_files, bases:[{id, name, file_count, updated_at, created_at, url}]}`
+- `notes`：`{count, latest:{id, title, url, updated_at, created_at} | null}`（`count` 来自 `GET /api/v1/notes/search` 的 `total`）
+- `recordings`：`{count, capped, latest:{id, title, state, url, ...} | null}`（`capped=true` 表示达到 50 条/页上限，实际可能更多）
+- `totals`：`{knowledge_bases, knowledge_files, notes, recordings}`
+- `errors`：某段落失败时记录错误（其他段照常返回；全部正常时省略）
+- `generated_at`：服务器时间戳（秒）
+
+---
+
 ## 返回大小上限与分页默认值（一次调用不会把整份大文件或二进制丢回调用方）
 
 | 工具 | 参数 | 默认 | 上限 | 续页方式 |
@@ -640,6 +789,22 @@ embedding / ASR 按需服务的状态（运行地址、加载状态、空闲倒�
 | `list_recordings` | `limit` / `offset` | 20 / 0 | 50 | `offset` |
 | `search_notes` | `limit` / `page` | 30 / 1 | 100 | `page` |
 | `get_knowledge` | — | 一次返回全部文件元数据（**只有元数据，无正文**） | — | 大库改用 `list_knowledge_files` 分页 |
+| `search_everywhere` | `top_k` / `max_per_source` / `sources` / `include_snippets` | 5 / `null`(= `top_k`) / `"all"` / `true` | `top_k` 50、`max_per_source` 50（≤ `top_k`） | 调大 `top_k`；`knowledge` 语义部分与 `search_knowledge` 同源 |
+| `capture` | `target` / `wait_seconds` / `tags` | `"note"` / 30 / `null` | `wait_seconds` 传给索引轮询 | — |
+| `capture_url` | `target` / `source` / `wait_seconds` | `"note"` / `"url"` / 30 | — | — |
+| `capture_audio` | `target` / `filename` / `language` / `timeout_seconds` / `wait_seconds` | `"note"` / `null`（`audio.wav`）/ `null` / `null`（`OPENWEBUI_TRANSCRIBE_TIMEOUT`=240） / 30 | 转写 240s | — |
+| `list_recent` | `limit` / `kinds` | 20 / `"note\|knowledge_file\|recording"` | `limit` 100 | 调大 `limit`（每个知识库各取最新 `limit` 条再合并） |
+| `get_overview` | — | 无参数 | 录音每页最多 50（`capped` 标记） | — |
+
+### 新工具默认值速查（2026-12-16b）
+
+- `search_everywhere`：`top_k=5`、`max_per_source=null`（等价 `top_k`）、`sources="all"`、`knowledge_ids=null`、`include_snippets=true`；
+  关键词补查限时 20s、最多扫语义命中的 10 个文件。
+- `capture`：`target="note"`、`title=null`（首行前 30 字）、`tags=null`、`source=null`、`wait_seconds=30`。
+- `capture_url`：`target="note"`、`source="url"`、`wait_seconds=30`（抓取超时 120s）。
+- `capture_audio`：`target="note"`、`filename=null`（`audio.wav`）、`language=null`、`timeout_seconds=null`（240）、`wait_seconds=30`。
+- `list_recent`：`limit=20`、`kinds="note|knowledge_file|recording"`。
+- `get_overview`：无参数。
 
 - pptx / docx / pdf 的正文在 **服务端** 抽取（`--- slide N ---` / `--- page N ---` 分段，带 `pages[]` 字符范围），
   调用方拿到的是文本片段，不是二进制；不支持的二进制（zip/xlsx/图片/音视频）返回

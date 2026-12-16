@@ -37,6 +37,37 @@ def _recording_summary(client, r: dict[str, Any], detailed: bool = False) -> dic
     return out
 
 
+async def transcribe_audio(
+    client,
+    settings,
+    content_base64: str,
+    *,
+    filename: str | None = None,
+    language: str | None = None,
+    timeout_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Shared inline-base64 STT call used by `transcribe` and `capture_audio`."""
+    content = decode_base64_payload(content_base64)
+    filename = filename or "audio.wav"
+    content_type = mimetypes.guess_type(filename)[0] or "audio/wav"
+    timeout = float(timeout_seconds or settings.transcribe_timeout)
+    data = {"language": language} if language else None
+    res = await client.post(
+        "/api/v1/audio/transcriptions",
+        data=data,
+        files={"file": (filename, content, content_type)},
+        timeout=timeout,
+    )
+    text = res.get("text") if isinstance(res, dict) else str(res)
+    return {
+        "text": text,
+        "filename": filename,
+        "size": len(content),
+        "language": language,
+        "timeout_seconds": timeout,
+    }
+
+
 def register(mcp, client, settings) -> None:
     @mcp.tool()
     async def transcribe(
@@ -65,25 +96,14 @@ def register(mcp, client, settings) -> None:
 
         Pass the audio inline as base64 (`content_base64` + `filename`); no filesystem path
         and no upload step. Returns {text, filename, size, language, timeout_seconds}."""
-        content = decode_base64_payload(content_base64)
-        filename = filename or "audio.wav"
-        content_type = mimetypes.guess_type(filename)[0] or "audio/wav"
-        timeout = float(timeout_seconds or settings.transcribe_timeout)
-        data = {"language": language} if language else None
-        res = await client.post(
-            "/api/v1/audio/transcriptions",
-            data=data,
-            files={"file": (filename, content, content_type)},
-            timeout=timeout,
+        return await transcribe_audio(
+            client,
+            settings,
+            content_base64,
+            filename=filename,
+            language=language,
+            timeout_seconds=timeout_seconds,
         )
-        text = res.get("text") if isinstance(res, dict) else str(res)
-        return {
-            "text": text,
-            "filename": filename,
-            "size": len(content),
-            "language": language,
-            "timeout_seconds": timeout,
-        }
 
     @mcp.tool()
     async def list_recordings(

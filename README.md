@@ -6,22 +6,24 @@
 通过 **MCP（Streamable HTTP）** 暴露给外部 AI agent（Alma / Claude Code / Codex 等），相当于给精简镜像
 挂上一个「外挂的数据库 + 操作台」。每个实体返回里都带 open-webui UI 的可访问 URL，agent 给出链接即可直接点开查看。
 
-- **43 个工具**，按 5 组注册：知识库、文件与回收站、笔记、录音/转写、模型与服务；**纯远程零本地依赖**（没有 `path` 参数，上传 / 音频全部内联 base64）
+- **49 个工具**，按 6 组注册：知识库、文件与回收站、笔记、录音/转写、模型与服务、综合搜索/一键入库/总览；**纯远程零本地依赖**（没有 `path` 参数，上传 / 音频全部内联 base64）
+- **当笔记用也顺手**：`search_everywhere` 一次搜笔记 + 知识库 + 录音，`capture` / `capture_url` / `capture_audio` 一句话入库（文本 / 网页 / 语音转写），`list_recent` 看最近记了什么，`get_overview` 看全局总览
 - **在线查看 / 检索**：分段读（offset/limit）、批量读（游标 + 字符预算）、chunk 分页、服务端关键词 / 正则 grep；pptx（按幻灯片）/ docx / pdf（按页）在服务端抽取文本，不把整份二进制丢回调用方
 - **无状态 Streamable HTTP**（FastMCP，`/mcp`），`Authorization: Bearer` 鉴权，拒绝浏览器 `Origin`
 - 纯 Python 3.11+，依赖 `mcp`、`httpx`、`uvicorn`、`pypdf`
-- 单测 43 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token）
+- 单测 55 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token）
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
 | [docs/CONNECT-AGENTS.md](docs/CONNECT-AGENTS.md) | **接你的 agent 一页纸**：Claude Code / Codex / Cursor / Cline / 通用 JSON-RPC / magpie hub |
-| [docs/TOOLS.md](docs/TOOLS.md) | 43 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
+| [docs/TOOLS.md](docs/TOOLS.md) | 49 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 工具 → open-webui HTTP API 的映射、请求链路、错误处理 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署（systemd）、目录与权限、升级、回滚、token 轮换 |
 | [docs/VERIFICATION-20261216.md](docs/VERIFICATION-20261216.md) | 上线验证记录（hub 联调、CRUD、转写、清理） |
 | [docs/REMOTE-AGENT-AUDIT-20261216.md](docs/REMOTE-AGENT-AUDIT-20261216.md) | 「开箱即用」对照审查：工具清单 / 本地依赖清零 / 覆盖面 / 纯远程端到端验证 |
+| [docs/IMPROVEMENT-20261216b.md](docs/IMPROVEMENT-20261216b.md) | 第二批改进：统一搜索 / capture 一键入库 / 最近动态 / 总览（6 个新工具，43→49） |
 
 ## 架构
 
@@ -65,11 +67,12 @@ openwebui_mcp/
     notes.py        笔记（6 个）
     media.py        转写与录音任务（4 个）
     system.py       模型连接与服务调度（5 个）
+    search_capture.py  跨源搜索 / capture 一键入库 / 最近动态 / 总览（6 个）
 deploy/open-webui-mcp.service   systemd unit（最小权限加固）
 tests/                          pytest（mock 全部 HTTP）
 ```
 
-## 工具一览（43 个）
+## 工具一览（49 个）
 
 > 完整参数表、返回值与示例见 [docs/TOOLS.md](docs/TOOLS.md)。
 
@@ -141,6 +144,17 @@ tests/                          pytest（mock 全部 HTTP）
 | `service_control` | 启动 / 停止 / 重启按需服务（`embedding`、`asr`） |
 | `get_retrieval_config` | RAG 配置（`key` / `token` / `secret` 等字段递归打码为 `***`） |
 
+### 综合搜索 / 一键入库 / 最近动态（6）
+
+| 工具 | 作用 |
+| --- | --- |
+| `search_everywhere` | 并行搜 **笔记 + 知识库（语义 + 命中文件关键词补查，合并去重）+ 录音**，统一返回 `{kind, id, title, snippet, score?, url, knowledge_id?, file_id?, updated_at?}`；`sources` 可限定，`top_k` / `max_per_source` 控制数量，`include_snippets=false` 省 token；每源单独报耗时/错误 |
+| `capture` | 一句话入库：`target="note"` 建 markdown 笔记（标题默认取首行，`tags` 写进 `meta.tags` + 真实笔记标签）；`target="knowledge"` 加文本到知识库并等索引（返回 `file_id` + 链接） |
+| `capture_url` | 抓网页正文（走 open-webui SSRF-safe URL loader，`process=false`）再按 `capture` 存成笔记 / 知识库文件 |
+| `capture_audio` | **内联 `content_base64`** 语音转写并把文本存成笔记 / 知识库文件（返回 `transcription` + id + url） |
+| `list_recent` | 最近更新的笔记 / 知识库文件 / 录音（`limit`、`kinds`），按时间倒序合并 |
+| `get_overview` | 一个调用看总览：各知识库文件数 + 最近更新、笔记数、录音数、最新条目 |
+
 **不做**：channels / automations / tools / skills / prompts / evaluations / images / calendar / subagents
 等（这些在最小镜像里已砍掉，对应路由不存在）。
 
@@ -199,7 +213,7 @@ OPENWEBUI_TRANSCRIBE_TIMEOUT=240
 ```bash
 uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[test]"     # 或 pip install -r requirements.txt
-.venv/bin/python -m pytest -q                              # 43 passed
+.venv/bin/python -m pytest -q                              # 55 passed
 
 cp .env.example .env                                       # 填 OPENWEBUI_TOKEN / MCP_TOKEN
 chmod 600 .env
@@ -373,7 +387,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 ```
 
 测试全部 mock HTTP（`tests/conftest.py` 用 `httpx.MockTransport` 路由假响应），覆盖配置校验、客户端错误映射、
-各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（43 个，含「无 `path` 参数、每个参数有 description」断言）冒烟。
+各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（49 个，含「无 `path` 参数、每个参数有 description」断言）冒烟。
 
 - 新增工具：在 `openwebui_mcp/tools/<group>.py` 的 `register()` 里加 `@mcp.tool()` 异步函数，
   参数用类型注解 + 默认值（FastMCP 自动生成 schema），在 docstring 里写清用途与限制；
@@ -392,7 +406,8 @@ uv pip install --python .venv/bin/python -e ".[test]"
 
 `open-webui-mcp` is an MCP (Streamable HTTP) server that exposes a minimal Open WebUI instance's
 retained capabilities — knowledge bases & directories, files & recycle bin, notes, audio
-transcription/recordings, and model/service management — to AI agents. It ships 43 tools, authenticates
+transcription/recordings, model/service management, plus cross-source search (`search_everywhere`),
+one-call capture, recent activity and an overview — to AI agents. It ships 49 tools, authenticates
 callers with a Bearer token, talks to Open WebUI with an admin API key, and runs as an unprivileged
 systemd service. See [docs/TOOLS.md](docs/TOOLS.md) for the full tool reference and
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment.

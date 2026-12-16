@@ -21,6 +21,19 @@ def _note_md(data: Any) -> str:
     return ""
 
 
+def _note_tags(note: dict[str, Any]) -> list[str]:
+    tags = note.get("tags") or []
+    out: list[str] = []
+    for t in tags:
+        if isinstance(t, dict):
+            name = t.get("name")
+        else:
+            name = t
+        if name:
+            out.append(str(name))
+    return out
+
+
 def _note_summary(client, note: dict[str, Any], preview_chars: int = 300) -> dict[str, Any]:
     md = _note_md(note.get("data"))
     preview, truncated = trim_text(md, preview_chars)
@@ -29,6 +42,7 @@ def _note_summary(client, note: dict[str, Any], preview_chars: int = 300) -> dic
         "title": note.get("title"),
         "preview": preview,
         "preview_truncated": truncated,
+        "tags": _note_tags(note),
         "is_pinned": note.get("is_pinned"),
         "folder_id": note.get("folder_id"),
         "write_access": note.get("write_access"),
@@ -45,6 +59,7 @@ def _note_full(client, note: dict[str, Any]) -> dict[str, Any]:
         "content_md": _note_md(note.get("data")),
         "data": note.get("data"),
         "meta": note.get("meta"),
+        "tags": _note_tags(note),
         "folder_id": note.get("folder_id"),
         "is_pinned": note.get("is_pinned"),
         "write_access": note.get("write_access"),
@@ -77,7 +92,19 @@ def register(mcp, client) -> None:
     async def get_note(note_id: Annotated[str, Field(description="Note id (from list_notes / search_notes).")]) -> dict[str, Any]:
         """Get a note with its full markdown content."""
         note = await client.get(f"/api/v1/notes/{note_id}")
-        return _note_full(client, note)
+        out = _note_full(client, note)
+        # open-webui's GET /notes/{id} omits the tag list; fetch it separately when available.
+        try:
+            tags = await client.get(f"/api/v1/notes/{note_id}/tags")
+            if isinstance(tags, list):
+                out["tags"] = [
+                    t.get("name") if isinstance(t, dict) else str(t)
+                    for t in tags
+                    if (t.get("name") if isinstance(t, dict) else t)
+                ]
+        except Exception:
+            pass
+        return out
 
     @mcp.tool()
     async def create_note(

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from . import files, knowledge, knowledge_read, media, notes, system
+from . import files, knowledge, knowledge_read, media, notes, search_capture, system
 
 
 def register_all(mcp, client, settings) -> None:
@@ -10,3 +10,4 @@ def register_all(mcp, client, settings) -> None:
     notes.register(mcp, client)
     media.register(mcp, client, settings)
     system.register(mcp, client)
+    search_capture.register(mcp, client, settings)
