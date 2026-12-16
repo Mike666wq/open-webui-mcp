@@ -1,0 +1,26 @@
+[Unit]
+Description=Open WebUI MCP server (Streamable HTTP)
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=openwebui-mcp
+Group=openwebui-mcp
+WorkingDirectory=/opt/open-webui-mcp
+EnvironmentFile=/opt/open-webui-mcp/private/env
+ExecStart=/opt/open-webui-mcp/venv/bin/python -B -m openwebui_mcp
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
