@@ -137,7 +137,8 @@ set -a; . ./.env; set +a
 
 ### 部署到 mint（/opt/open-webui-mcp）
 
-1. 同步代码：`rsync -a --exclude .venv --exclude .git --exclude __pycache__ ./ root@mint:/opt/open-webui-mcp/`
+1. 同步代码：`rsync -a --delete --exclude .venv --exclude venv --exclude private --exclude .git --exclude __pycache__ ./ root@mint:/opt/open-webui-mcp/
+# 注意：不要删掉 /opt/open-webui-mcp/venv 与 private/（env 文件）——exclude 它们`
 2. 服务用户与依赖：
    ```bash
    useradd --system --home /opt/open-webui-mcp --shell /usr/sbin/nologin openwebui-mcp
