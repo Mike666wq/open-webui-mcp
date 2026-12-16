@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+
 import httpx
 
 from conftest import make_env
@@ -7,6 +9,37 @@ from conftest import make_env
 
 def json_resp(data, status=200):
     return httpx.Response(status, json=data)
+
+
+async def test_rename_file_and_upload_file():
+    def handler(rec):
+        if rec.method == "POST" and rec.path == "/api/v1/files/f1/rename":
+            return json_resp(
+                {"id": "f1", "filename": rec.json["filename"], "meta": {"name": rec.json["filename"], "size": 5}}
+            )
+        if rec.method == "POST" and rec.path == "/api/v1/files/":
+            assert rec.params["process"] == "true"
+            return json_resp(
+                {"id": "f9", "filename": "up.md", "meta": {"name": "up.md", "size": 5, "content_type": "text/markdown"}}
+            )
+        raise AssertionError((rec.method, rec.path))
+
+    tools, router, _ = make_env(handler)
+    renamed = await tools["rename_file"]("f1", "renamed.md")
+    assert router.calls[0].json == {"filename": "renamed.md"}
+    assert renamed["renamed"] is True and renamed["filename"] == "renamed.md"
+    assert renamed["content_url"].endswith("/api/v1/files/f1/content")
+
+    up = await tools["upload_file"](
+        filename="up.md", content_base64=base64.b64encode(b"# note").decode()
+    )
+    assert up["id"] == "f9" and up["uploaded"] is True and up["bytes"] == 6
+    assert b"up.md" in router.calls[1].content
+    try:
+        await tools["upload_file"](filename="x.md", content_base64="")
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
 
 
 async def test_list_and_read_files():

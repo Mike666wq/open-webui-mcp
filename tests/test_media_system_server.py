@@ -15,14 +15,15 @@ def json_resp(data, status=200):
     return httpx.Response(status, json=data)
 
 
-async def test_transcribe_from_base64_and_path(tmp_path):
+async def test_transcribe_from_base64_only():
     def handler(rec):
         assert rec.method == "POST" and rec.path == "/api/v1/audio/transcriptions"
         return json_resp({"text": "你好世界"})
 
     tools, router, _ = make_env(handler)
+    b64 = base64.b64encode(b"RIFFfake").decode()
     res = await tools["transcribe"](
-        content_base64=base64.b64encode(b"RIFFfake").decode(),
+        content_base64=b64,
         filename="a.wav",
         language="zh",
         timeout_seconds=120,
@@ -32,15 +33,17 @@ async def test_transcribe_from_base64_and_path(tmp_path):
     assert b"a.wav" in router.calls[0].content
     assert b"RIFFfake" in router.calls[0].content
 
-    audio = tmp_path / "b.wav"
-    audio.write_bytes(b"RIFFdata")
-    res2 = await tools["transcribe"](path=str(audio))
-    assert res2["filename"] == "b.wav"
-    try:
-        await tools["transcribe"]()
-        raise AssertionError("expected ValueError")
-    except ValueError:
-        pass
+    # data: URL prefix + line wrapping + missing padding are tolerated
+    wrapped = "data:audio/wav;base64," + " ".join([b64[:4], b64[4:]])
+    res2 = await tools["transcribe"](content_base64=wrapped)
+    assert res2["filename"] == "audio.wav"
+
+    for bad in ("", "***", "data:audio/wav;base64,"):
+        try:
+            await tools["transcribe"](content_base64=bad)
+            raise AssertionError("expected ValueError")
+        except ValueError:
+            pass
 
 
 async def test_recordings_tools():
@@ -207,7 +210,8 @@ def test_server_auth_and_tools_list():
             h["Mcp-Session-Id"] = r.headers["mcp-session-id"]
         r = c.post("/mcp", headers=h, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         assert r.status_code == 200
-        names = {t["name"] for t in r.json()["result"]["tools"]}
+        listed = r.json()["result"]["tools"]
+        names = {t["name"] for t in listed}
         expected = {
             "list_knowledge_bases",
             "get_knowledge",
@@ -231,6 +235,8 @@ def test_server_auth_and_tools_list():
             "read_knowledge_files",
             "list_files",
             "read_file_content",
+            "rename_file",
+            "upload_file",
             "delete_file",
             "list_recycle_bin",
             "restore_resource",
@@ -252,6 +258,16 @@ def test_server_auth_and_tools_list():
             "get_retrieval_config",
         }
         assert names == expected
+        # every tool carries a description, and no public schema asks for a local filesystem path
+        forbidden = {"path", "local_path", "file_path", "audio_path", "source_path"}
+        for t in listed:
+            assert t.get("description"), t["name"]
+            props = set((t.get("inputSchema") or {}).get("properties", {}))
+            assert not (props & forbidden), (t["name"], props & forbidden)
+        by_name = {t["name"]: t for t in listed}
+        for name in ("upload_file_to_knowledge", "transcribe", "upload_file"):
+            props = by_name[name]["inputSchema"]["properties"]
+            assert "content_base64" in props and props["content_base64"].get("description")
         # tools/call round-trip
         r = c.post(
             "/mcp",

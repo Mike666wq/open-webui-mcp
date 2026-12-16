@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from typing import Any
+import mimetypes
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..filetext import DEFAULT_READ_LIMIT, MAX_READ_LIMIT, extract_document
+from .common import decode_base64_payload
 
 
 def _file_summary(client, f: dict[str, Any]) -> dict[str, Any]:
@@ -23,8 +27,10 @@ def _file_summary(client, f: dict[str, Any]) -> dict[str, Any]:
 
 def register(mcp, client) -> None:
     @mcp.tool()
-    async def list_files(page: int = 1) -> dict[str, Any]:
-        """List files in the open-webui file store (50 per page, metadata only)."""
+    async def list_files(
+        page: Annotated[int, Field(description="1-based page number (50 files per page).")] = 1,
+    ) -> dict[str, Any]:
+        """List files in the open-webui file store (50 per page, metadata only, no contents)."""
         res = await client.get(
             "/api/v1/files/", params={"page": max(1, page), "content": "false"}
         )
@@ -37,10 +43,14 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def read_file_content(
-        file_id: str,
-        offset: int = 0,
-        limit: int | None = None,
-        max_chars: int | None = None,
+        file_id: Annotated[str, Field(description="File id (from list_files, list_knowledge_files or get_knowledge).")],
+        offset: Annotated[int, Field(description="Character offset to start reading from (default 0); pass next_offset to continue.")] = 0,
+        limit: Annotated[
+            int | None, Field(description="Max characters to return, 1..200000 (default 20000).")
+        ] = None,
+        max_chars: Annotated[
+            int | None, Field(description="Legacy alias for limit (used only when limit is omitted).")
+        ] = None,
     ) -> dict[str, Any]:
         """Read a file's text content with offset/limit (cursor) pagination — list files /
         read file / read knowledge file content.
@@ -78,7 +88,67 @@ def register(mcp, client) -> None:
         }
 
     @mcp.tool()
-    async def delete_file(file_id: str, permanent: bool = False) -> dict[str, Any]:
+    async def rename_file(
+        file_id: Annotated[str, Field(description="File id to rename (a knowledge-base file or a file-store file).")],
+        filename: Annotated[str, Field(description="New file name, including the extension, e.g. 第3章-中断.md.")],
+    ) -> dict[str, Any]:
+        """Rename a file (the name shown in knowledge-base listings and file metadata).
+
+        Note: already-stored vector chunks may keep the old name in their metadata, so
+        semantic hits can still show the previous filename until the file is re-indexed;
+        keyword grep / read tools use the new name immediately."""
+        res = await client.post(f"/api/v1/files/{file_id}/rename", json={"filename": filename})
+        source = res if isinstance(res, dict) and res.get("id") else {"id": file_id}
+        out = _file_summary(client, source)
+        out["renamed"] = True
+        out["filename"] = out.get("filename") or filename
+        return out
+
+    @mcp.tool()
+    async def upload_file(
+        filename: Annotated[
+            str,
+            Field(description="File name WITH extension (e.g. notes.md / handout.pdf) — the extension decides how it is processed."),
+        ],
+        content_base64: Annotated[
+            str,
+            Field(description="Base64 of the raw file bytes, inline (data: URL prefix, line breaks and missing '=' padding tolerated)."),
+        ],
+        process: Annotated[
+            bool,
+            Field(description="Extract/process the file on the server (default true); false stores it as-is."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Upload a file into the open-webui file store (NOT attached to a knowledge base).
+
+        Use upload_file_to_knowledge to put a file into a knowledge base instead; use this
+        one when you only need a file entity (id + content_url) that can later be attached
+        with add_file_to_knowledge. Returns id, filename, size, content_url."""
+        content = decode_base64_payload(content_base64)
+        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        if filename.lower().endswith((".md", ".markdown")):
+            content_type = "text/markdown"
+        uploaded = await client.post(
+            "/api/v1/files/",
+            params={"process": "true" if process else "false", "process_in_background": "false"},
+            files={"file": (filename, content, content_type)},
+            timeout=180.0,
+        )
+        if not isinstance(uploaded, dict) or not uploaded.get("id"):
+            raise ValueError(f"open-webui upload returned no file id: {uploaded!r}")
+        out = _file_summary(client, uploaded)
+        out["uploaded"] = True
+        out["size"] = out.get("size") or len(content)
+        out["bytes"] = len(content)
+        return out
+
+    @mcp.tool()
+    async def delete_file(
+        file_id: Annotated[str, Field(description="File id to delete.")],
+        permanent: Annotated[
+            bool, Field(description="false (default) = recycle bin (7 days); true = purge immediately.")
+        ] = False,
+    ) -> dict[str, Any]:
         """Delete a file. By default it goes to the recycle bin; permanent=true purges it."""
         res = await client.delete(f"/api/v1/files/{file_id}")
         out: dict[str, Any] = {
@@ -118,7 +188,13 @@ def register(mcp, client) -> None:
         return {"items": items, "count": len(items)}
 
     @mcp.tool()
-    async def restore_resource(resource_type: str, resource_id: str) -> dict[str, Any]:
+    async def restore_resource(
+        resource_type: Annotated[
+            str,
+            Field(description="Kind of item: file | note | knowledge | chat | share | knowledge_file | knowledge_directory."),
+        ],
+        resource_id: Annotated[str, Field(description="id (or original_id) of the recycle-bin entry shown by list_recycle_bin.")],
+    ) -> dict[str, Any]:
         """Restore an item from the recycle bin. resource_type: file|note|knowledge|chat|share|knowledge_file|knowledge_directory."""
         res = await client.post(
             "/api/v1/resources/restore",
@@ -128,9 +204,14 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def purge_resource(
-        resource_type: str,
-        resource_id: str,
-        confirm_shared: bool = False,
+        resource_type: Annotated[
+            str,
+            Field(description="Kind of item: file | note | knowledge | chat | share | knowledge_file | knowledge_directory."),
+        ],
+        resource_id: Annotated[str, Field(description="id of the item to delete permanently (irreversible).")],
+        confirm_shared: Annotated[
+            bool, Field(description="Must be true when the item is shared with other users.")
+        ] = False,
     ) -> dict[str, Any]:
         """Permanently delete a resource (also clears its recycle-bin entry)."""
         res = await client.post(

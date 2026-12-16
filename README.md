@@ -6,20 +6,22 @@
 通过 **MCP（Streamable HTTP）** 暴露给外部 AI agent（Alma / Claude Code / Codex 等），相当于给精简镜像
 挂上一个「外挂的数据库 + 操作台」。每个实体返回里都带 open-webui UI 的可访问 URL，agent 给出链接即可直接点开查看。
 
-- **41 个工具**，按 5 组注册：知识库、文件与回收站、笔记、录音/转写、模型与服务
+- **43 个工具**，按 5 组注册：知识库、文件与回收站、笔记、录音/转写、模型与服务；**纯远程零本地依赖**（没有 `path` 参数，上传 / 音频全部内联 base64）
 - **在线查看 / 检索**：分段读（offset/limit）、批量读（游标 + 字符预算）、chunk 分页、服务端关键词 / 正则 grep；pptx（按幻灯片）/ docx / pdf（按页）在服务端抽取文本，不把整份二进制丢回调用方
 - **无状态 Streamable HTTP**（FastMCP，`/mcp`），`Authorization: Bearer` 鉴权，拒绝浏览器 `Origin`
 - 纯 Python 3.11+，依赖 `mcp`、`httpx`、`uvicorn`、`pypdf`
-- 单测 42 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例
+- 单测 43 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token）
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/TOOLS.md](docs/TOOLS.md) | 41 个工具逐个说明：参数表、返回值、调用示例 |
+| [docs/CONNECT-AGENTS.md](docs/CONNECT-AGENTS.md) | **接你的 agent 一页纸**：Claude Code / Codex / Cursor / Cline / 通用 JSON-RPC / magpie hub |
+| [docs/TOOLS.md](docs/TOOLS.md) | 43 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 工具 → open-webui HTTP API 的映射、请求链路、错误处理 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署（systemd）、目录与权限、升级、回滚、token 轮换 |
 | [docs/VERIFICATION-20261216.md](docs/VERIFICATION-20261216.md) | 上线验证记录（hub 联调、CRUD、转写、清理） |
+| [docs/REMOTE-AGENT-AUDIT-20261216.md](docs/REMOTE-AGENT-AUDIT-20261216.md) | 「开箱即用」对照审查：工具清单 / 本地依赖清零 / 覆盖面 / 纯远程端到端验证 |
 
 ## 架构
 
@@ -56,10 +58,10 @@ openwebui_mcp/
   __main__.py       uvicorn 入口（0.0.0.0:18766，proxy_headers=False，access_log=False）
   filetext.py       服务端文本抽取（pptx/docx/pdf/纯文本）+ 短时缓存 + chunk/行匹配工具
   tools/
-    common.py       redact_secrets / trim_text
+    common.py       redact_secrets / trim_text / decode_base64_payload
     knowledge.py    知识库 + 目录 + 检索（17 个工具）
     knowledge_read.py  分段/批量读、chunk、grep（3 个工具）
-    files.py        文件与回收站（6 个）
+    files.py        文件与回收站（8 个，含 rename_file / upload_file）
     notes.py        笔记（6 个）
     media.py        转写与录音任务（4 个）
     system.py       模型连接与服务调度（5 个）
@@ -67,7 +69,7 @@ deploy/open-webui-mcp.service   systemd unit（最小权限加固）
 tests/                          pytest（mock 全部 HTTP）
 ```
 
-## 工具一览（41 个）
+## 工具一览（43 个）
 
 > 完整参数表、返回值与示例见 [docs/TOOLS.md](docs/TOOLS.md)。
 
@@ -83,7 +85,7 @@ tests/                          pytest（mock 全部 HTTP）
 | `reindex_knowledge` | 逐文件重建向量索引（可限定 `file_ids`） |
 | `list_knowledge_files` | 知识库内文件（可按目录 / 关键词过滤）+ 目录树 + breadcrumbs |
 | `add_file_to_knowledge` | 把已有 `file_id` 挂到知识库并索引，轮询等索引完成 |
-| `upload_file_to_knowledge` | 上传新文件（`content_base64` 或服务本地 `path`）并索引 |
+| `upload_file_to_knowledge` | 上传新文件（**内联 `content_base64`** + `filename`）并索引 |
 | `add_text_to_knowledge` | 文本落成文件并索引，返回 `file_id` |
 | `remove_file_from_knowledge` | 解除挂载（链接进回收站保留 7 天，不再可检索） |
 | `list_directories` | 列出全部目录及完整路径 |
@@ -96,12 +98,14 @@ tests/                          pytest（mock 全部 HTTP）
 | `grep_knowledge` | 服务端关键词 / 正则 grep 知识库（或 `file_ids`）：返回 `file_id` / `filename` / `line_number` / `char_offset` / `match` / `line` / `context`，可 `offset` 翻页 |
 | `read_knowledge_files` | 批量读（`file_ids` 或 `knowledge_id`+`directory_id`）：游标 `cursor`（`"N"` 或 `"N:offset"`）+ `max_files` + `max_total_chars` 预算保护 |
 
-### 文件与回收站（6）
+### 文件与回收站（8）
 
 | 工具 | 作用 |
 | --- | --- |
 | `list_files` | 文件列表（50/页，仅元数据） |
 | `read_file_content` | 读正文（`offset` / `limit` 分页，返回 `total_length` / `has_more` / `next_offset`）；pptx/docx/pdf 服务端抽文本，按幻灯片/页分段；不支持的二进制报 `binary file not readable` |
+| `rename_file` | 重命名文件（知识库文件 / 文件库文件通用，列表立即显示新名字） |
+| `upload_file` | 内联 base64 上传到文件库（不挂知识库），返回 `id` + `content_url` |
 | `delete_file` | 删除文件（默认回收站；`permanent=true` 永久清除） |
 | `list_recycle_bin` | 回收站条目（类型、过期时间、是否可恢复） |
 | `restore_resource` | 恢复回收站条目（`file` / `note` / `knowledge` / …） |
@@ -122,7 +126,7 @@ tests/                          pytest（mock 全部 HTTP）
 
 | 工具 | 作用 |
 | --- | --- |
-| `transcribe` | 音频转文字（`content_base64` 或服务本地 `path`；ASR 冷启动约 50–60s） |
+| `transcribe` | 音频转文字（**内联 `content_base64`**；ASR 冷启动约 50–60s） |
 | `list_recordings` | 录音转文档任务列表 |
 | `get_recording` | 单个任务详情（chunks / error / config / 笔记链接） |
 | `cancel_recording` | 取消排队/运行中的转写任务 |
@@ -195,7 +199,7 @@ OPENWEBUI_TRANSCRIBE_TIMEOUT=240
 ```bash
 uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[test]"     # 或 pip install -r requirements.txt
-.venv/bin/python -m pytest -q                              # 29 passed
+.venv/bin/python -m pytest -q                              # 43 passed
 
 cp .env.example .env                                       # 填 OPENWEBUI_TOKEN / MCP_TOKEN
 chmod 600 .env
@@ -224,6 +228,8 @@ systemctl status open-webui-mcp --no-pager
 ```
 
 ## 接入 agent
+
+> 一页纸版（Claude Code / Codex / Cursor / Cline / 通用 JSON-RPC / hub + 请求头与排错）：[docs/CONNECT-AGENTS.md](docs/CONNECT-AGENTS.md)。
 
 MCP 端点是 **Streamable HTTP**（无状态、JSON 响应），路径 `/mcp`。所有请求都要带：
 
@@ -327,8 +333,8 @@ Claude Code（`.mcp.json`）或兼容 Streamable HTTP 的客户端：
   `add_file_to_knowledge` 会用 `wait_seconds` 轮询文件状态（`meta.status=completed` 且
   `meta.collection_name=<kb_id>`，或 `meta.index_state[<kb_id>].state=completed`）直到索引完成再返回，
   紧跟着 `search_knowledge` 不会撞到「collection 尚不存在」。超时返回 `indexed=false, state=indexing`。
-- 外部 agent 传文件 / 音频一律用 `content_base64` + `filename`；`path` 仅对服务进程可见的路径有效
-  （systemd `PrivateTmp=true` 时看不到宿主 `/tmp`）。
+- 外部 agent 传文件 / 音频一律用 `content_base64` + `filename`：schema 里没有 `path` 参数，调用方不需要落盘、
+  不需要共享目录，也不依赖服务进程能看到什么路径。`data:<mime>;base64,` 前缀、换行、缺 `=` 补齐都会被宽容解码。
 - 做 CRUD 自测建议用 `alma_mcp_test_` 之类前缀建临时实体，测完 `delete_knowledge(permanent=true)` /
   `delete_note(permanent=true)` / `purge_resource('file', ...)` 清干净。
 
@@ -346,8 +352,9 @@ Claude Code（`.mcp.json`）或兼容 Streamable HTTP 的客户端：
 - **输出打码**：`get_services_status`、`service_control`、`get_retrieval_config`、`list_provider_connections`
   返回前会把键名含 `key` / `token` / `secret` / `password` / `credential` / `authorization` 的值递归替换为 `***`；
   `list_provider_connections` 不返回连接配置里的凭证字段。
-- **文件传输走 base64**：`transcribe`、`upload_file_to_knowledge` 支持 `path` 只是方便同机调试；
-  跨主机/容器调用用 `content_base64`，避免依赖服务进程文件系统可见性（`PrivateTmp=true` 下的 `/tmp` 不可见）。
+- **文件传输只走内联 base64**：`transcribe`、`upload_file_to_knowledge`、`upload_file` 只接受
+  `content_base64`（schema 里没有 `path` 参数），调用方不落盘、不依赖服务进程文件系统可见性
+  （`PrivateTmp=true` 下也看不到宿主 `/tmp`）。
 - **token 轮换**：
   - `MCP_TOKEN`：`python3 -c "import secrets;print(secrets.token_urlsafe(32))"` 生成新值 → 更新 `private/env`
     与所有调用方（hub `library.json`、agent 配置）→ `systemctl restart open-webui-mcp`。轮换期间调用方会短暂 401。
@@ -366,7 +373,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 ```
 
 测试全部 mock HTTP（`tests/conftest.py` 用 `httpx.MockTransport` 路由假响应），覆盖配置校验、客户端错误映射、
-各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（38 个）冒烟。
+各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（43 个，含「无 `path` 参数、每个参数有 description」断言）冒烟。
 
 - 新增工具：在 `openwebui_mcp/tools/<group>.py` 的 `register()` 里加 `@mcp.tool()` 异步函数，
   参数用类型注解 + 默认值（FastMCP 自动生成 schema），在 docstring 里写清用途与限制；
@@ -385,7 +392,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 
 `open-webui-mcp` is an MCP (Streamable HTTP) server that exposes a minimal Open WebUI instance's
 retained capabilities — knowledge bases & directories, files & recycle bin, notes, audio
-transcription/recordings, and model/service management — to AI agents. It ships 38 tools, authenticates
+transcription/recordings, and model/service management — to AI agents. It ships 43 tools, authenticates
 callers with a Bearer token, talks to Open WebUI with an admin API key, and runs as an unprivileged
 systemd service. See [docs/TOOLS.md](docs/TOOLS.md) for the full tool reference and
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment.

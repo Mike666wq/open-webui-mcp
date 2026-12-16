@@ -1,16 +1,26 @@
-# 工具参考（41 个）
+# 工具参考（43 个）
 
-所有工具通过 MCP `tools/call` 调用，返回单个 JSON 对象（FastMCP 会包成 `content[0].text`）。
-经 hub 调用时工具名带前缀 `openwebui__`（如 `openwebui__search_knowledge`）；本文用不带前缀的名字。
+所有工具通过 MCP `tools/call` 调用，返回单个 JSON 对象（FastMCP 会包成 `content[0].text`，同时在
+`structuredContent` 给出同一对象）。经 hub 调用时工具名带前缀 `openwebui__`（如 `openwebui__search_knowledge`）；
+本文用不带前缀的名字。每个工具的 description 和每个参数（inputSchema 的 `description`）都在 `tools/list` 里
+可见，agent 不需要看本文档也能选对工具和参数。
 
 通用约定：
 
+- **纯远程、零本地依赖**：没有任何工具参数是文件系统路径（schema 里没有 `path` 一类字段）。
+  上传文件 / 音频一律把字节 **base64 内联** 放进 `content_base64`，配上 `filename`；MCP 服务在服务端（mint）
+  直接调 open-webui，调用方不需要落盘、不需要共享目录、不需要先下载再上传。
+  `content_base64` 容忍 `data:<mime>;base64,` 前缀、换行/空格和缺失的 `=` 补齐。
 - `xxx_id` 都是 open-webui 的对象 id（uuid 字符串）。
 - 实体返回通常带 `url` / `knowledge_url` / `content_url`，直接给用户点开即可。
 - `delete_*` 默认进回收站（保留 7 天，期间不可检索/不可见）；`permanent=true` 立即永久清除。
+- `directory_id` 语义统一：**省略（null）= 全部 / 根目标**；`""` = 知识库根目录；具体 id = 该目录。
+  （创建 / 移动 / 上传类工具里 `directory_id=null` 表示放到根目录。）
+- 分页 / 续读统一返回 `has_more` + `next_offset`（字符、命中数、chunk 或结果偏移）；批量读用 `next_cursor`。
 - 错误以 MCP tool error 返回（`isError=true`），消息形如 `open-webui 404 on GET /api/v1/...: detail`；
   超时是 `408`，连不上 open-webui 是 `502`。
-- 参数校验失败抛 `ValueError`（如「provide exactly one of path or content_base64」）。
+- 参数校验失败抛 `ValueError`（如「content_base64 is required (base64 of the raw bytes)」
+  「content_base64 is not valid base64」）。
 
 调用模板（JSON-RPC over Streamable HTTP，见 README「接入 agent」）：
 
@@ -127,18 +137,18 @@
 `unchecked`（`wait_seconds<=0`）；索引失败会报错。
 
 ### `upload_file_to_knowledge`
-上传新文件到 open-webui 文件库并挂进知识库、处理、索引。`path` 与 `content_base64` 必须二选一。
+把 **内联 base64** 内容上传为新文件，挂进知识库、处理、索引。没有 `path` 参数 —— 唯一入口是 `content_base64`。
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `knowledge_id` | string | — | 必填 |
-| `filename` | string | — | 必填；用 `path` 时若不传会退回取本地文件名（仍建议显式给出） |
-| `directory_id` | string? | `null` | 目标目录 |
-| `path` | string? | `null` | 服务进程可见的本地路径（`PrivateTmp=true` 下看不到宿主 `/tmp`） |
-| `content_base64` | string? | `null` | 文件内容 base64（外部调用推荐） |
-| `wait_seconds` | int | `30` | 等索引完成的秒数 |
+| `filename` | string | — | 必填；带扩展名（`.md`/`.txt`/`.pptx`/`.docx`/`.pdf`…），扩展名决定处理方式 |
+| `content_base64` | string | — | 必填；原始文件字节的 base64（容忍 `data:...;base64,` 前缀、换行、缺 `=` 补齐） |
+| `directory_id` | string? | `null` | 目标目录；`null` = 知识库根目录 |
+| `wait_seconds` | int | `30` | 等索引完成的秒数（`0` = 不等，返回 `indexed=false, state=unchecked`） |
 
 内容类型按扩展名猜（`.md`/`.markdown` 固定 `text/markdown`）。上传超时 180s。
+`indexed=true, state=completed` 表示向量索引已就绪，可以立刻 `search_knowledge`。
 返回：`{knowledge_id, file_id, filename, size, directory_id, indexed, state, knowledge_url, content_url}`。
 
 ```json
@@ -354,7 +364,7 @@ content, offset, length, total_length, has_more, next_offset}]}`。
 
 ---
 
-## 文件与回收站（6）
+## 文件与回收站（8）
 
 ### `list_files`
 列出 open-webui 文件库（50 条/页，仅元数据）。
@@ -388,6 +398,32 @@ pages, page, content_url}`。
   不会把二进制塞回调用方。
 - 抽取结果在服务端短时缓存（约 10 分钟，按 file id + 元数据指纹），重复读 / grep 不再下载或解析。
 - `max_chars` 截断时 `truncated=true`；`has_more` 为 `true` 时用 `next_offset` 继续读。
+
+### `rename_file`
+重命名文件（知识库里的文件和文件库里的文件是同一个实体，都可以改）。对应 `POST /api/v1/files/{id}/rename`，
+同时更新 `filename` 和 `meta.name`，知识库文件列表立即显示新名字。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `file_id` | string | 必填 |
+| `filename` | string | 必填；新名字，带扩展名（如 `第3章-中断.md`） |
+
+返回：`{id, filename, size, content_type, status, ..., content_url, renamed: true}`。
+注意：已经写入向量库的 chunk 元数据可能仍保留旧文件名，语义检索结果里的 `filename` 要等该文件重新索引
+（`reindex_knowledge`）后才变；关键词 grep / 读取类工具立刻使用新名字。
+
+### `upload_file`
+把 **内联 base64** 内容上传到 open-webui 文件库（**不**挂任何知识库），适合只要一个文件实体
+（`id` + `content_url`），之后再用 `add_file_to_knowledge` 挂进知识库。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `filename` | string | — | 必填；带扩展名，决定处理方式 |
+| `content_base64` | string | — | 必填；原始字节的 base64（同上，容忍 data: 前缀/换行/缺 `=`） |
+| `process` | bool | `true` | 在服务端做文本抽取/处理；`false` 原样保存 |
+
+返回：`{id, filename, size, content_type, status, created_at, updated_at, content_url, uploaded: true, bytes}`。
+要放进知识库请直接用 `upload_file_to_knowledge`（一步完成上传 + 挂载 + 索引）。
 
 ### `delete_file`
 删除文件（默认回收站；`permanent=true` 再永久清除）。
@@ -499,18 +535,18 @@ pages, page, content_url}`。
 ## 录音 / 转写（4）
 
 ### `transcribe`
-音频转文字（走 open-webui `/api/v1/audio/transcriptions`，中文可用）。`path` 和 `content_base64` 必须二选一。
+音频转文字（走 open-webui `/api/v1/audio/transcriptions`，中文可用）。音频以 **内联 base64** 传入
+（`content_base64` 必填），没有 `path` 参数，调用方无需落盘或共享文件。
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `path` | string? | `null` | 服务进程可见路径（systemd `PrivateTmp=true` 看不到宿主 `/tmp`） |
-| `content_base64` | string? | `null` | 音频内容 base64（外部调用推荐） |
-| `filename` | string? | `audio.wav` | 用于猜 MIME（`.wav`/`.mp3`/`.m4a`/…） |
-| `language` | string? | `null` | 如 `zh` |
+| `content_base64` | string | — | 必填；音频字节的 base64，容忍 `data:audio/...;base64,` 前缀 / 换行 / 缺 `=` |
+| `filename` | string? | `audio.wav` | 带音频扩展名，用于猜 MIME（`.wav`/`.mp3`/`.m4a`/`.ogg`/`.flac`） |
+| `language` | string? | `null` | 如 `zh`；不给由服务端判定 |
 | `timeout_seconds` | int? | `OPENWEBUI_TRANSCRIBE_TIMEOUT`（240） | 转写超时秒数 |
 
 返回：`{text, filename, size, language, timeout_seconds}`。ASR 是 Windows 上的按需模型，冷启动约 50–60s，
-已用 240s 超时兜住。
+已用 240s 超时兜住（客户端自己的 MCP 调用超时也要 ≥ 240s）。
 
 ```json
 {"content_base64": "UklGR...", "filename": "voice.wav", "language": "zh"}
@@ -586,3 +622,28 @@ embedding / ASR 按需服务的状态（运行地址、加载状态、空闲倒�
 读取 RAG / 检索配置（`*_KEY`、`*_TOKEN` 等敏感值递归打码为 `***`）。
 
 无参数。返回：`/api/v1/retrieval/config` 的响应（打码后）。
+
+---
+
+## 返回大小上限与分页默认值（一次调用不会把整份大文件或二进制丢回调用方）
+
+| 工具 | 参数 | 默认 | 上限 | 续页方式 |
+| --- | --- | --- | --- | --- |
+| `read_file_content` | `limit`（旧别名 `max_chars`） | 20000 字符 | 200000 | `next_offset` + `has_more` |
+| `read_knowledge_file_chunks` | `chunk_size` / `limit_chunk` / `overlap` | 1000 / 10 / 100 | 4000 / 50（单次最多 200000 字符）/ `chunk_size-1` | `next_offset_chunk` + `has_more` |
+| `grep_knowledge` | `max_results` / `context_lines` | 50 / 1 | 500 / 5 | `offset`（`next_offset`）+ `has_more` |
+| `read_knowledge_files` | `limit`（每文件）/ `max_files` / `max_total_chars` | 8000 / 10 / 50000 | 200000 / 50 / 500000 | `next_cursor`（`"N"` 或 `"N:char_offset"`） |
+| `search_knowledge` | `top_k` / `offset` | 5 / 0 | 50 | `next_offset` + `has_more`（hybrid 每页最多 `2*top_k` 条） |
+| `list_knowledge_files` | `limit` / `page` | 50 / 1 | 200 | `page` |
+| `list_files` | `page` | 1 | —（open-webui 每页 50） | `page` |
+| `list_notes` | `limit` / `page` | 50 / 1 | 200 | `page`；预览固定截 300 字符 |
+| `list_recordings` | `limit` / `offset` | 20 / 0 | 50 | `offset` |
+| `search_notes` | `limit` / `page` | 30 / 1 | 100 | `page` |
+| `get_knowledge` | — | 一次返回全部文件元数据（**只有元数据，无正文**） | — | 大库改用 `list_knowledge_files` 分页 |
+
+- pptx / docx / pdf 的正文在 **服务端** 抽取（`--- slide N ---` / `--- page N ---` 分段，带 `pages[]` 字符范围），
+  调用方拿到的是文本片段，不是二进制；不支持的二进制（zip/xlsx/图片/音视频）返回
+  `binary file not readable: <name> (<type>)` 错误而不是字节流。
+- 抽取结果在服务端内存缓存 10 分钟（最多 96 个文件 / 2400 万字符），重复读 / grep 不重复下载解析。
+- `content_base64` 没有单独的 MCP 侧硬上限（请求体约为文件大小的 1.33 倍）；是否接受由 open-webui
+  自身的上传限制决定，上传类调用超时 180s、转写 240s。

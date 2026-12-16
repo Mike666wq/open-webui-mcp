@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from .common import redact_secrets
 
 
 def register(mcp, client) -> None:
     @mcp.tool()
-    async def list_models(purpose: str = "chat") -> dict[str, Any]:
+    async def list_models(
+        purpose: Annotated[
+            str,
+            Field(description="Model purpose: chat | embedding | transcription | speech | image | all (default chat)."),
+        ] = "chat",
+    ) -> dict[str, Any]:
         """List visible models for a purpose (chat, embedding, transcription, speech, image, all)."""
         res = await client.get("/api/v1/providers/models", params={"purpose": purpose})
         rows = res.get("data") if isinstance(res, dict) else (res or [])
@@ -72,7 +79,10 @@ def register(mcp, client) -> None:
         return redact_secrets(res)
 
     @mcp.tool()
-    async def service_control(service_id: str, action: str) -> dict[str, Any]:
+    async def service_control(
+        service_id: Annotated[str, Field(description="On-demand service id, e.g. embedding or asr.")],
+        action: Annotated[str, Field(description="start | stop | restart.")],
+    ) -> dict[str, Any]:
         """Control an on-demand service: action = start | stop | restart (service_id e.g. embedding, asr)."""
         action = action.strip().lower()
         if action not in ("start", "stop", "restart"):

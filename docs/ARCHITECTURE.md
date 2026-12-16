@@ -87,6 +87,8 @@
 | --- | --- |
 | `list_files` | `GET /api/v1/files/?page&content=false` |
 | `read_file_content` | `filetext.extract_document(file_id)`：纯文本 `GET /api/v1/files/{id}/data/content`（回退 `GET .../content`）；pptx/docx/pdf `GET /api/v1/files/{id}/content` 取原文服务端抽取；`GET /api/v1/files/{id}` 取文件名/内容类型 |
+| `rename_file` | `POST /api/v1/files/{id}/rename` `{filename}`（同时更新 `filename` 与 `meta.name`） |
+| `upload_file` | `POST /api/v1/files/?process=<true\|false>&process_in_background=false`（multipart，content_base64 解码后内联上传，timeout 180s） |
 | `delete_file` | `DELETE /api/v1/files/{id}`；`permanent` 时 `POST /api/v1/resources/delete` `{ids:[id], type:"file", permanent:true}` |
 | `list_recycle_bin` | `GET /api/v1/resources/recycle-bin` |
 | `restore_resource` | `POST /api/v1/resources/restore` `{ids:[id], type}` |

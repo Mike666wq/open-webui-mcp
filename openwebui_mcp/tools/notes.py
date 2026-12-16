@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from .common import trim_text
 
@@ -60,8 +62,11 @@ def _note_data(content: str | None) -> dict[str, Any] | None:
 
 def register(mcp, client) -> None:
     @mcp.tool()
-    async def list_notes(limit: int = 50, page: int = 1) -> dict[str, Any]:
-        """List notes (newest first). Returns short previews and UI links."""
+    async def list_notes(
+        limit: Annotated[int, Field(description="Max notes to return, 1..200 (default 50).")] = 50,
+        page: Annotated[int, Field(description="1-based page number (default 1).")] = 1,
+    ) -> dict[str, Any]:
+        """List notes (newest first). Returns short previews (first ~300 chars) and UI links."""
         notes = await client.get("/api/v1/notes/", params={"page": page})
         notes = notes or []
         limit = max(1, min(int(limit), 200))
@@ -69,16 +74,18 @@ def register(mcp, client) -> None:
         return {"items": items, "count": len(items), "page": page}
 
     @mcp.tool()
-    async def get_note(note_id: str) -> dict[str, Any]:
+    async def get_note(note_id: Annotated[str, Field(description="Note id (from list_notes / search_notes).")]) -> dict[str, Any]:
         """Get a note with its full markdown content."""
         note = await client.get(f"/api/v1/notes/{note_id}")
         return _note_full(client, note)
 
     @mcp.tool()
     async def create_note(
-        title: str, content: str = "", meta: dict[str, Any] | None = None
+        title: Annotated[str, Field(description="Note title.")],
+        content: Annotated[str, Field(description="Note body in markdown (default empty).")] = "",
+        meta: Annotated[dict[str, Any] | None, Field(description="Optional note metadata object.")] = None,
     ) -> dict[str, Any]:
-        """Create a markdown note."""
+        """Create a markdown note. Returns the note with its id, content_md and UI url."""
         if not title.strip():
             raise ValueError("title must not be empty")
         body: dict[str, Any] = {
@@ -92,10 +99,10 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def update_note(
-        note_id: str,
-        title: str | None = None,
-        content: str | None = None,
-        meta: dict[str, Any] | None = None,
+        note_id: Annotated[str, Field(description="Note id to update.")],
+        title: Annotated[str | None, Field(description="New title; omit to keep.")] = None,
+        content: Annotated[str | None, Field(description="New markdown body (replaces the whole content); omit to keep.")] = None,
+        meta: Annotated[dict[str, Any] | None, Field(description="New metadata object (replaces the old meta); omit to keep.")] = None,
     ) -> dict[str, Any]:
         """Update a note's title, markdown content and/or meta (only provided fields change)."""
         if title is None and content is None and meta is None:
@@ -111,7 +118,12 @@ def register(mcp, client) -> None:
         return _note_full(client, note)
 
     @mcp.tool()
-    async def delete_note(note_id: str, permanent: bool = False) -> dict[str, Any]:
+    async def delete_note(
+        note_id: Annotated[str, Field(description="Note id to delete.")],
+        permanent: Annotated[
+            bool, Field(description="false (default) = recycle bin; true = purge immediately.")
+        ] = False,
+    ) -> dict[str, Any]:
         """Delete a note. Default goes to the recycle bin; permanent=true purges it."""
         res = await client.delete(f"/api/v1/notes/{note_id}/delete")
         out: dict[str, Any] = {
@@ -131,7 +143,9 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def search_notes(
-        query: str, page: int = 1, limit: int = 30
+        query: Annotated[str, Field(description="Keyword / phrase to search for in notes.")],
+        page: Annotated[int, Field(description="1-based page number (default 1).")] = 1,
+        limit: Annotated[int, Field(description="Max notes to return, 1..100 (default 30).")] = 30,
     ) -> dict[str, Any]:
         """Search notes by keyword."""
         if not query.strip():

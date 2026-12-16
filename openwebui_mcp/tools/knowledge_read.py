@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..filetext import (
     MAX_READ_LIMIT,
@@ -215,11 +217,21 @@ async def grep_targets(
 def register(mcp, client) -> None:
     @mcp.tool()
     async def read_knowledge_file_chunks(
-        file_id: str,
-        offset_chunk: int = 0,
-        limit_chunk: int = 10,
-        chunk_size: int = 1000,
-        overlap: int = 100,
+        file_id: Annotated[
+            str, Field(description="File id (a knowledge-base file or a file-store file, from list_knowledge_files / list_files).")
+        ],
+        offset_chunk: Annotated[
+            int, Field(description="First chunk index to return (0-based); use next_offset_chunk to continue.")
+        ] = 0,
+        limit_chunk: Annotated[
+            int, Field(description="Chunks per call, 1..50 (default 10).")
+        ] = 10,
+        chunk_size: Annotated[
+            int, Field(description="Characters per chunk, 200..4000 (default 1000).")
+        ] = 1000,
+        overlap: Annotated[
+            int, Field(description="Character overlap between consecutive chunks (default 100).")
+        ] = 100,
     ) -> dict[str, Any]:
         """Read a file (knowledge base or file store) as sequential text chunks with positions.
 
@@ -266,17 +278,23 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def grep_knowledge(
-        pattern: str,
-        knowledge_id: str | None = None,
-        directory_id: str | None = None,
-        file_ids: list[str] | None = None,
-        file_id: str | None = None,
-        is_regex: bool = False,
-        case_sensitive: bool = False,
-        context_lines: int = 1,
-        max_results: int = 50,
-        offset: int = 0,
-        recursive: bool = True,
+        pattern: Annotated[
+            str, Field(description="Text to find (literal substring by default; a regular expression when is_regex=true).")
+        ],
+        knowledge_id: Annotated[
+            str | None, Field(description="Limit the search to this knowledge base. Omit with file_ids to search all knowledge bases.")
+        ] = None,
+        directory_id: Annotated[
+            str | None, Field(description="Directory filter: '' = root only, a directory id = that directory; omit = whole knowledge base.")
+        ] = None,
+        file_ids: Annotated[list[str] | None, Field(description="Explicit list of file ids to search.")] = None,
+        file_id: Annotated[str | None, Field(description="Single file id (alias for file_ids=[id]).")] = None,
+        is_regex: Annotated[bool, Field(description="Treat pattern as a Python regular expression (default false = literal).")] = False,
+        case_sensitive: Annotated[bool, Field(description="Case-sensitive match (default false).")] = False,
+        context_lines: Annotated[int, Field(description="Lines of context before/after each match, 0..5 (default 1).")] = 1,
+        max_results: Annotated[int, Field(description="Matches per page, 1..500 (default 50); page with offset + has_more/next_offset.")] = 50,
+        offset: Annotated[int, Field(description="Match offset for paging (default 0).")] = 0,
+        recursive: Annotated[bool, Field(description="When directory_id is set, include subdirectories (default true).")] = True,
     ) -> dict[str, Any]:
         """Keyword or regex grep inside knowledge base files (server-side), returning
         file_id / filename / line_number / char_offset / match / line / context.
@@ -326,15 +344,15 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def read_knowledge_files(
-        file_ids: list[str] | None = None,
-        knowledge_id: str | None = None,
-        directory_id: str | None = None,
-        recursive: bool = True,
-        cursor: str | int = 0,
-        max_files: int = 10,
-        offset: int = 0,
-        limit: int = 8000,
-        max_total_chars: int = 50000,
+        file_ids: Annotated[list[str] | None, Field(description="Explicit file ids to read, in order.")] = None,
+        knowledge_id: Annotated[str | None, Field(description="Read files of this knowledge base (files sorted by filename); alternative to file_ids.")] = None,
+        directory_id: Annotated[str | None, Field(description="With knowledge_id: '' = root, a directory id = that directory; omit = whole knowledge base.")] = None,
+        recursive: Annotated[bool, Field(description="Include subdirectories when directory_id is set (default true).")] = True,
+        cursor: Annotated[str | int, Field(description="Opaque resume cursor from the previous call's next_cursor ('N' or 'N:char_offset'); start with 0.")] = 0,
+        max_files: Annotated[int, Field(description="Max files to return in this call, 1..50 (default 10).")] = 10,
+        offset: Annotated[int, Field(description="Character offset inside the first file (default 0).")] = 0,
+        limit: Annotated[int, Field(description="Max characters returned per file, 1..200000 (default 8000).")] = 8000,
+        max_total_chars: Annotated[int, Field(description="Total character budget for the whole call, 1..500000 (default 50000).")] = 50000,
     ) -> dict[str, Any]:
         """Batch-read several files (or a knowledge directory) in one call with budget
         protection and a resumable cursor.

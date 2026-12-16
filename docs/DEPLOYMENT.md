@@ -131,8 +131,8 @@ WantedBy=multi-user.target
 ```
 
 - `-B`：不写 `.pyc`（`/opt/open-webui-mcp` 只读）。
-- `PrivateTmp=true`：服务有自己的 `/tmp`，**看不到宿主 `/tmp`**——所以 `transcribe` / `upload_file_to_knowledge`
-  的 `path` 只对服务进程可见的路径有效，外部调用请用 `content_base64`。
+- `PrivateTmp=true`：服务有自己的 `/tmp`，**看不到宿主 `/tmp`**——本服务也不接受任何文件系统路径参数：
+  `transcribe` / `upload_file_to_knowledge` / `upload_file` 只收内联 `content_base64`，完全不依赖服务进程能看到什么路径。
 - `ProtectSystem=strict`：整个文件系统只读（`private/env` 也只是读）。
 - 日志走 journald：`journalctl -u open-webui-mcp -n 100 --no-pager`（`log_level=warning`，正常时几乎无输出）。
 

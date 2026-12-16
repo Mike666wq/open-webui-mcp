@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import base64
-import binascii
 import mimetypes
-from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
+
+from .common import decode_base64_payload
 
 
 def _recording_url(client, recording_id: str) -> str:
@@ -39,31 +40,32 @@ def _recording_summary(client, r: dict[str, Any], detailed: bool = False) -> dic
 def register(mcp, client, settings) -> None:
     @mcp.tool()
     async def transcribe(
-        path: str | None = None,
-        content_base64: str | None = None,
-        filename: str | None = None,
-        language: str | None = None,
-        timeout_seconds: int | None = None,
+        content_base64: Annotated[
+            str,
+            Field(
+                description="Base64 of the audio bytes, passed inline (wav/mp3/m4a/ogg/flac; "
+                "a leading data:audio/...;base64, prefix, line breaks and missing '=' padding are tolerated). "
+                "This is the only way to pass audio: nothing is read from the caller's or server's disk."
+            ),
+        ],
+        filename: Annotated[
+            str | None,
+            Field(description="File name WITH audio extension, e.g. memo.wav (controls the audio type); default audio.wav."),
+        ] = None,
+        language: Annotated[
+            str | None,
+            Field(description="Optional spoken language hint (e.g. zh, en); default auto."),
+        ] = None,
+        timeout_seconds: Annotated[
+            int | None,
+            Field(description="Client-side wait for the STT call in seconds; default 240 (the ASR model cold-starts in ~50s)."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Transcribe an audio file (Chinese supported) via open-webui STT.
-        Provide either `content_base64` (+ filename) or a `path` visible to the MCP service
-        process (on the mint systemd unit PrivateTmp=true hides /tmp — prefer base64).
-        The Windows ASR model is on-demand: a cold start can take ~50s, hence the 240s timeout."""
-        if bool(path) == bool(content_base64):
-            raise ValueError("provide exactly one of path or content_base64")
-        if path:
-            p = Path(path)
-            if not p.is_file():
-                raise ValueError(f"audio file not found: {path}")
-            content = p.read_bytes()
-            filename = filename or p.name
-        else:
-            try:
-                content = base64.b64decode(content_base64, validate=True)
-            except (binascii.Error, ValueError):
-                raise ValueError("content_base64 is not valid base64") from None
-        if not content:
-            raise ValueError("audio content is empty")
+        """Transcribe an audio clip (Chinese supported) to text via open-webui STT.
+
+        Pass the audio inline as base64 (`content_base64` + `filename`); no filesystem path
+        and no upload step. Returns {text, filename, size, language, timeout_seconds}."""
+        content = decode_base64_payload(content_base64)
         filename = filename or "audio.wav"
         content_type = mimetypes.guess_type(filename)[0] or "audio/wav"
         timeout = float(timeout_seconds or settings.transcribe_timeout)
@@ -84,7 +86,10 @@ def register(mcp, client, settings) -> None:
         }
 
     @mcp.tool()
-    async def list_recordings(offset: int = 0, limit: int = 20) -> dict[str, Any]:
+    async def list_recordings(
+        offset: Annotated[int, Field(description="Number of most-recent jobs to skip (default 0).")] = 0,
+        limit: Annotated[int, Field(description="Max jobs to return, 1..50 (default 20).")] = 20,
+    ) -> dict[str, Any]:
         """List recording-to-document jobs (most recent first, 50 per page from open-webui)."""
         rows = await client.get("/api/v1/recordings/", params={"offset": max(0, int(offset))})
         rows = rows or []
@@ -93,13 +98,17 @@ def register(mcp, client, settings) -> None:
         return {"items": items, "count": len(items), "offset": max(0, int(offset))}
 
     @mcp.tool()
-    async def get_recording(recording_id: str) -> dict[str, Any]:
+    async def get_recording(
+        recording_id: Annotated[str, Field(description="Recording job id from list_recordings.")],
+    ) -> dict[str, Any]:
         """Get one recording job's status and details (with UI link)."""
         r = await client.get(f"/api/v1/recordings/{recording_id}")
         return _recording_summary(client, r, detailed=True)
 
     @mcp.tool()
-    async def cancel_recording(recording_id: str) -> dict[str, Any]:
+    async def cancel_recording(
+        recording_id: Annotated[str, Field(description="Recording job id to cancel.")],
+    ) -> dict[str, Any]:
         """Cancel a queued/running recording transcription job."""
         r = await client.post(f"/api/v1/recordings/{recording_id}/cancel")
         return _recording_summary(client, r, detailed=True)

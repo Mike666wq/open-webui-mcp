@@ -121,7 +121,7 @@ async def test_add_text_to_knowledge_uploads_then_indexes_and_waits():
     assert "filename=\"note.md\"" in router.calls[0].headers.get("content-type", "") or b"note.md" in router.calls[0].content
 
 
-async def test_upload_file_to_knowledge_base64_and_path(tmp_path):
+async def test_upload_file_to_knowledge_base64_only():
     def handler(rec):
         if rec.method == "POST" and rec.path == "/api/v1/files/":
             return json_resp({"id": "f10", "filename": "x.md"})
@@ -137,10 +137,13 @@ async def test_upload_file_to_knowledge_base64_and_path(tmp_path):
     )
     assert res["file_id"] == "f10" and res["indexed"] is True and res["size"] == 4
 
-    f = tmp_path / "y.txt"
-    f.write_text("hello", encoding="utf-8")
+    # data: URL prefix + wrapped lines + missing padding are accepted
+    raw = base64.b64encode(b"hello world!!").decode().rstrip("=")
     res2 = await tools["upload_file_to_knowledge"](
-        knowledge_id="k1", filename="y.txt", path=str(f), wait_seconds=0
+        knowledge_id="k1",
+        filename="y.txt",
+        content_base64="data:text/plain;base64," + raw[:6] + "\n" + raw[6:],
+        wait_seconds=0,
     )
     assert res2["state"] == "unchecked"
 
@@ -148,15 +151,23 @@ async def test_upload_file_to_knowledge_base64_and_path(tmp_path):
 async def test_upload_validation_errors():
     tools, _, _ = make_env(lambda rec: json_resp({}))
     for kwargs in [
-        dict(knowledge_id="k", filename="a"),  # neither path nor base64
-        dict(knowledge_id="k", filename="a", path="/x", content_base64="aGk="),
-        dict(knowledge_id="k", filename="a", path="/definitely/not/here"),
+        dict(knowledge_id="k", filename="a", content_base64=""),  # empty
         dict(knowledge_id="k", filename="a", content_base64="***"),
     ]:
         try:
             await tools["upload_file_to_knowledge"](**kwargs)
             raise AssertionError("expected ValueError")
         except ValueError:
+            pass
+    # content_base64 is required and `path` no longer exists as a tool parameter
+    for kwargs in (
+        dict(knowledge_id="k", filename="a"),
+        dict(knowledge_id="k", filename="a", content_base64="aGk=", path="/x"),
+    ):
+        try:
+            await tools["upload_file_to_knowledge"](**kwargs)
+            raise AssertionError("expected TypeError")
+        except TypeError:
             pass
 
 

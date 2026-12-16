@@ -1,15 +1,30 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import mimetypes
 import time
 import uuid
-from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from .common import trim_text
+from pydantic import Field
+
+from .common import decode_base64_payload, trim_text
+
+KnowledgeId = Annotated[str, Field(description="Knowledge base id (from list_knowledge_bases).")]
+DirectoryId = Annotated[
+    str | None,
+    Field(
+        description="Directory id inside the knowledge base. Omit (null) = all files; "
+        "empty string '' = the knowledge base root only."
+    ),
+]
+WaitSeconds = Annotated[
+    int,
+    Field(
+        description="Seconds to poll until open-webui finishes indexing the file (0 = return immediately "
+        "with indexed=false). Default 30."
+    ),
+]
 
 
 def _kb_url(client, kb_id: str) -> str:
@@ -153,8 +168,15 @@ def _directory_list(directories: list[dict[str, Any]], client, knowledge_id: str
 
 def register(mcp, client) -> None:
     @mcp.tool()
-    async def list_knowledge_bases(query: str | None = None, page: int = 1) -> dict[str, Any]:
-        """List knowledge bases (paged). Optional `query` does a name/description search."""
+    async def list_knowledge_bases(
+        query: Annotated[
+            str | None,
+            Field(description="Optional name/description search; omit to list all knowledge bases."),
+        ] = None,
+        page: Annotated[int, Field(description="1-based page number (default 1).")] = 1,
+    ) -> dict[str, Any]:
+        """List knowledge bases (paged). Optional `query` does a name/description search.
+        Returns items[] with id/name/file_count/url, plus total and page."""
         if query:
             res = await client.get(
                 "/api/v1/knowledge/search", params={"query": query, "page": page}
@@ -171,8 +193,8 @@ def register(mcp, client) -> None:
         }
 
     @mcp.tool()
-    async def get_knowledge(knowledge_id: str) -> dict[str, Any]:
-        """Get one knowledge base with its file list (metadata only)."""
+    async def get_knowledge(knowledge_id: KnowledgeId) -> dict[str, Any]:
+        """Get one knowledge base with its file list (metadata only, no file contents)."""
         kb = await client.get(f"/api/v1/knowledge/{knowledge_id}")
         summary = _kb_summary(client, kb)
         files = kb.get("files") or []
@@ -199,8 +221,11 @@ def register(mcp, client) -> None:
         return summary
 
     @mcp.tool()
-    async def create_knowledge(name: str, description: str = "") -> dict[str, Any]:
-        """Create a knowledge base. Returns the new knowledge base with its UI url."""
+    async def create_knowledge(
+        name: Annotated[str, Field(description="Display name of the new knowledge base.")],
+        description: Annotated[str, Field(description="Optional description.")] = "",
+    ) -> dict[str, Any]:
+        """Create a knowledge base. Returns the new knowledge base with its id and UI url."""
         if not name.strip():
             raise ValueError("name must not be empty")
         kb = await client.post(
@@ -211,9 +236,13 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def update_knowledge(
-        knowledge_id: str,
-        name: str | None = None,
-        description: str | None = None,
+        knowledge_id: KnowledgeId,
+        name: Annotated[
+            str | None, Field(description="New name; omit to keep the current name.")
+        ] = None,
+        description: Annotated[
+            str | None, Field(description="New description; omit to keep the current one.")
+        ] = None,
     ) -> dict[str, Any]:
         """Rename or re-describe a knowledge base (keeps whichever field you omit)."""
         if name is None and description is None:
@@ -228,7 +257,15 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def delete_knowledge(
-        knowledge_id: str, permanent: bool = False, confirm_shared: bool = False
+        knowledge_id: KnowledgeId,
+        permanent: Annotated[
+            bool,
+            Field(description="false (default) = move to recycle bin (7 days); true = purge immediately."),
+        ] = False,
+        confirm_shared: Annotated[
+            bool,
+            Field(description="Must be true to delete a knowledge base shared with other users."),
+        ] = False,
     ) -> dict[str, Any]:
         """Delete a knowledge base. By default it goes to the recycle bin (7 days);
         permanent=true purges it immediately."""
@@ -258,7 +295,11 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def reindex_knowledge(
-        knowledge_id: str, file_ids: list[str] | None = None
+        knowledge_id: KnowledgeId,
+        file_ids: Annotated[
+            list[str] | None,
+            Field(description="Optional subset of file ids to re-index; omit = every file in the knowledge base."),
+        ] = None,
     ) -> dict[str, Any]:
         """Re-index files of one knowledge base (optionally only the given file_ids)."""
         files = await _kb_files_all(client, knowledge_id)
@@ -287,14 +328,18 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def list_knowledge_files(
-        knowledge_id: str,
-        query: str | None = None,
-        directory_id: str | None = None,
-        page: int = 1,
-        limit: int = 50,
+        knowledge_id: KnowledgeId,
+        query: Annotated[
+            str | None, Field(description="Optional filename substring filter.")
+        ] = None,
+        directory_id: DirectoryId = None,
+        page: Annotated[int, Field(description="1-based page number (default 1).")] = 1,
+        limit: Annotated[
+            int, Field(description="Files per page, 1..200 (default 50).")
+        ] = 50,
     ) -> dict[str, Any]:
         """List files in a knowledge base. `directory_id` = "" lists root only;
-        omit it for all files. Returns files, directories and breadcrumbs."""
+        omit it for all files. Returns files (metadata + file_id), directories and breadcrumbs."""
         params: dict[str, Any] = {
             "page": page,
             "limit": max(1, min(limit, 200)),
@@ -317,11 +362,19 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def add_file_to_knowledge(
-        knowledge_id: str,
-        file_id: str,
-        directory_id: str | None = None,
-        process: bool = True,
-        wait_seconds: int = 30,
+        knowledge_id: KnowledgeId,
+        file_id: Annotated[
+            str,
+            Field(description="Existing open-webui file id (from list_files or an earlier upload)."),
+        ],
+        directory_id: Annotated[
+            str | None,
+            Field(description="Directory id to place the file in; null/omit = knowledge base root."),
+        ] = None,
+        process: Annotated[
+            bool, Field(description="Process + index the file after attaching (default true).")
+        ] = True,
+        wait_seconds: WaitSeconds = 30,
     ) -> dict[str, Any]:
         """Attach an existing open-webui file (by file_id) to a knowledge base and index it."""
         res = await client.post(
@@ -348,30 +401,34 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def upload_file_to_knowledge(
-        knowledge_id: str,
-        filename: str,
-        directory_id: str | None = None,
-        path: str | None = None,
-        content_base64: str | None = None,
-        wait_seconds: int = 30,
+        knowledge_id: KnowledgeId,
+        filename: Annotated[
+            str,
+            Field(
+                description="File name WITH extension, e.g. notes.md / lecture.pptx — the extension "
+                "decides how open-webui processes the file."
+            ),
+        ],
+        content_base64: Annotated[
+            str,
+            Field(
+                description="Base64 of the raw file bytes, passed inline (a leading data:<mime>;base64, "
+                "prefix, line breaks and missing '=' padding are tolerated). This is the only way to "
+                "upload: nothing is read from the caller's machine or the server's disk."
+            ),
+        ],
+        directory_id: Annotated[
+            str | None,
+            Field(description="Directory id to place the file in; null/omit = knowledge base root."),
+        ] = None,
+        wait_seconds: WaitSeconds = 30,
     ) -> dict[str, Any]:
-        """Upload a new file (from a server-local `path` or base64 content) into a knowledge base,
-        process it and index it."""
-        if bool(path) == bool(content_base64):
-            raise ValueError("provide exactly one of path or content_base64")
-        if path:
-            file_path = Path(path)
-            if not file_path.is_file():
-                raise ValueError(f"file not found: {path}")
-            content = file_path.read_bytes()
-            filename = filename or file_path.name
-        else:
-            try:
-                content = base64.b64decode(content_base64, validate=True)
-            except (binascii.Error, ValueError):
-                raise ValueError("content_base64 is not valid base64") from None
-        if not content:
-            raise ValueError("file content is empty")
+        """Upload a new file into a knowledge base from inline base64 content, process it and index it.
+
+        Works for any file type open-webui accepts (md/txt/pptx/docx/pdf/...). Returns file_id,
+        size, indexed/state, knowledge_url and content_url. The file is processed on the server;
+        the caller never needs a local path or a shared filesystem."""
+        content = decode_base64_payload(content_base64)
         content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         if filename.lower().endswith((".md", ".markdown")):
             content_type = "text/markdown"
@@ -395,11 +452,17 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def add_text_to_knowledge(
-        knowledge_id: str,
-        text: str,
-        filename: str | None = None,
-        directory_id: str | None = None,
-        wait_seconds: int = 30,
+        knowledge_id: KnowledgeId,
+        text: Annotated[str, Field(description="Plain text / markdown content (UTF-8) to store as a file.")],
+        filename: Annotated[
+            str | None,
+            Field(description="Optional file name; default text-<random>.md. Add an extension to control the type."),
+        ] = None,
+        directory_id: Annotated[
+            str | None,
+            Field(description="Directory id to place the file in; null/omit = knowledge base root."),
+        ] = None,
+        wait_seconds: WaitSeconds = 30,
     ) -> dict[str, Any]:
         """Create a text note as a file and add it to a knowledge base (indexed for search)."""
         if not text or not text.strip():
@@ -427,7 +490,11 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def remove_file_from_knowledge(
-        knowledge_id: str, file_id: str, confirm_shared: bool = False
+        knowledge_id: KnowledgeId,
+        file_id: Annotated[str, Field(description="File id to detach from the knowledge base.")],
+        confirm_shared: Annotated[
+            bool, Field(description="Must be true when the file is shared to other users/knowledge bases.")
+        ] = False,
     ) -> dict[str, Any]:
         """Detach a file from a knowledge base (the link goes to the recycle bin for 7 days)."""
         await client.post(
@@ -442,7 +509,7 @@ def register(mcp, client) -> None:
         }
 
     @mcp.tool()
-    async def list_directories(knowledge_id: str) -> dict[str, Any]:
+    async def list_directories(knowledge_id: KnowledgeId) -> dict[str, Any]:
         """List all directories of a knowledge base with their full paths."""
         res = await client.get(
             f"/api/v1/knowledge/{knowledge_id}/files",
@@ -457,7 +524,11 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def create_directory(
-        knowledge_id: str, name: str, parent_id: str | None = None
+        knowledge_id: KnowledgeId,
+        name: Annotated[str, Field(description="Directory name.")],
+        parent_id: Annotated[
+            str | None, Field(description="Parent directory id; null/omit = knowledge base root.")
+        ] = None,
     ) -> dict[str, Any]:
         """Create a directory inside a knowledge base (parent_id null = root)."""
         if not name.strip():
@@ -474,10 +545,13 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def rename_directory(
-        knowledge_id: str,
-        directory_id: str,
-        name: str | None = None,
-        new_parent_id: str | None = None,
+        knowledge_id: KnowledgeId,
+        directory_id: Annotated[str, Field(description="Directory id to rename and/or move.")],
+        name: Annotated[str | None, Field(description="New name; omit to keep the current name.")] = None,
+        new_parent_id: Annotated[
+            str | None,
+            Field(description="New parent directory id; '' moves it to the root; omit to keep the current parent."),
+        ] = None,
     ) -> dict[str, Any]:
         """Rename and/or move a directory. new_parent_id="" moves it to the root."""
         if name is None and new_parent_id is None:
@@ -501,10 +575,18 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def delete_directory(
-        knowledge_id: str,
-        directory_id: str,
-        move_files: bool = True,
-        confirm_shared: bool = False,
+        knowledge_id: KnowledgeId,
+        directory_id: Annotated[str, Field(description="Directory id to delete.")],
+        move_files: Annotated[
+            bool,
+            Field(
+                description="true (default) = move contained files to the parent directory; "
+                "false = recycle the contained files too."
+            ),
+        ] = True,
+        confirm_shared: Annotated[
+            bool, Field(description="Must be true when contained files are shared.")
+        ] = False,
     ) -> dict[str, Any]:
         """Delete a directory. move_files=true (default) moves contained files to its parent;
         false recycles the contained files too."""
@@ -526,9 +608,11 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def move_files(
-        knowledge_id: str,
-        file_ids: list[str],
-        directory_id: str | None = None,
+        knowledge_id: KnowledgeId,
+        file_ids: Annotated[list[str], Field(description="File ids to move (one or more).")],
+        directory_id: Annotated[
+            str | None, Field(description="Target directory id; null/omit = knowledge base root.")
+        ] = None,
     ) -> dict[str, Any]:
         """Move files into a directory (directory_id null = knowledge base root)."""
         if not file_ids:
@@ -553,17 +637,37 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def search_knowledge(
-        query: str,
-        knowledge_ids: list[str] | None = None,
-        collection: str | None = None,
-        top_k: int = 5,
-        hybrid: bool | None = None,
-        mode: str = "semantic",
-        file_ids: list[str] | None = None,
-        file_id: str | None = None,
-        directory_id: str | None = None,
-        filename_contains: str | None = None,
-        offset: int = 0,
+        query: Annotated[str, Field(description="What to search for (natural language for semantic, phrase/substring for keyword).")],
+        knowledge_ids: Annotated[
+            list[str] | None,
+            Field(description="Knowledge base ids to search. Omit together with collection to search all knowledge bases."),
+        ] = None,
+        collection: Annotated[
+            str | None, Field(description="Single knowledge base id (alias for knowledge_ids=[id]).")
+        ] = None,
+        top_k: Annotated[int, Field(description="Results per page, 1..50 (default 5).")] = 5,
+        hybrid: Annotated[
+            bool | None,
+            Field(description="Passed to open-webui's RAG query (overrides its default hybrid setting)."),
+        ] = None,
+        mode: Annotated[
+            str,
+            Field(description="semantic (default) | keyword | hybrid. keyword = substring/keyword search with line numbers; use grep_knowledge for regex/context."),
+        ] = "semantic",
+        file_ids: Annotated[
+            list[str] | None, Field(description="Only return matches from these file ids.")
+        ] = None,
+        file_id: Annotated[str | None, Field(description="Single file id filter (alias for file_ids=[id]).")] = None,
+        directory_id: Annotated[
+            str | None,
+            Field(description="Directory filter: omit = all; '' = root; a directory id = that directory plus subdirectories."),
+        ] = None,
+        filename_contains: Annotated[
+            str | None, Field(description="Only return matches whose filename contains this substring (case-insensitive).")
+        ] = None,
+        offset: Annotated[
+            int, Field(description="Result offset for paging; response returns has_more / next_offset.")
+        ] = 0,
     ) -> dict[str, Any]:
         """Search knowledge bases: semantic RAG search, keyword/grep search, or both.
 
