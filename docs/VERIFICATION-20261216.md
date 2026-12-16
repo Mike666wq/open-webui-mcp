@@ -1,5 +1,7 @@
 # 部署与验证记录（2026-12-16）
 
+> 相关文档：[工具参考](TOOLS.md) · [架构](ARCHITECTURE.md) · [部署指南](DEPLOYMENT.md)
+
 ## 代码
 
 - 项目：`/Users/bbben/orca/workspaces/open-webui-mcp`

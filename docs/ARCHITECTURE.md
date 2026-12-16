@@ -1,0 +1,130 @@
+# 架构
+
+```
+┌─────────────┐   Bearer <MCP_TOKEN> 或 <gateway key>
+│ AI agent    │──────────────────────────────────────────────┐
+│ (Alma/CC/… )│                                              │
+└─────────────┘                                              ▼
+        │ 可选：经 MCP hub（:3425，工具前缀 openwebui__）  ┌─────────────────────────┐
+        └──────────────────────────────────────────────▶│ BearerGuard (ASGI)      │
+                                                          │  - 无 Authorization → 401│
+                                                          │  - 带 Origin → 401       │
+                                                          └───────────┬─────────────┘
+                                                                      ▼
+                                                          ┌─────────────────────────┐
+                                                          │ FastMCP (stateless_http)│
+                                                          │ /mcp, json_response     │
+                                                          │ DNS rebinding 白名单    │
+                                                          └───────────┬─────────────┘
+                                                                      ▼
+                                                          ┌─────────────────────────┐
+                                                          │ tools/*.py → client     │
+                                                          │ httpx.AsyncClient       │
+                                                          │ Authorization: Bearer   │
+                                                          │   <OPENWEBUI_TOKEN>     │
+                                                          └───────────┬─────────────┘
+                                                                      ▼
+                                                          ┌─────────────────────────┐
+                                                          │ open-webui :3000        │
+                                                          └─────────────────────────┘
+```
+
+## 进程内组件
+
+| 文件 | 职责 |
+| --- | --- |
+| `openwebui_mcp/config.py` | `Settings.from_env()` 读环境变量并校验（`OPENWEBUI_TOKEN` / `MCP_TOKEN` 必填，`MCP_TOKEN` ≥16 字符，端口 1–65535）；`allowed_hosts()` 生成 DNS rebinding 白名单（`127.0.0.1:<port>`、`localhost:<port>`、`172.24.0.1:<port>`（docker bridge，hub 用）、`192.168.31.60:<port>`、`testserver`、非通配 `HOST`、`MCP_ALLOWED_HOSTS`）。 |
+| `openwebui_mcp/client.py` | `OpenWebUIClient`：带 `Authorization: Bearer <OPENWEBUI_TOKEN>` 的 `httpx.AsyncClient`（`trust_env=False`，不吃环境代理）。`httpx.TimeoutException` → `OpenWebUIError(408)`；其他 `httpx.HTTPError` → `502`；≥400 保留 `detail`（截断到 600 字符）。`ui_url()` 拼 `<base>/<path>` 给 agent 点开。`aclose()` 未在 uvicorn 生命周期里显式调用（进程退出即回收）。 |
+| `openwebui_mcp/server.py` | `BearerGuard`（ASGI 中间件，`secrets.compare_digest` 比 `Bearer <MCP_TOKEN>`，见 `Origin` 直接 401）+ `build_app()` 构建 `FastMCP("Open WebUI", stateless_http=True, json_response=True)` 并注册全部工具。 |
+| `openwebui_mcp/__main__.py` | `uvicorn.run(app, host, port, proxy_headers=False, access_log=False, ws="none", limit_concurrency=25, log_level="warning")`。 |
+| `openwebui_mcp/tools/__init__.py` | `register_all(mcp, client, settings)` 按组注册。 |
+| `openwebui_mcp/tools/common.py` | `redact_secrets()`：键名按非字母数字切词后含 `key`/`token`/`secret`/`password`/`passwd`/`credential(s)`/`authorization` 的标量值替换为 `***`（递归 dict/list）；`trim_text()` 截断并返回 `truncated`。 |
+
+## 工具 → open-webui HTTP API 映射
+
+所有路径都带前缀 `/api/v1`。HTTP 方法指本服务发往 open-webui 的方法。
+
+### knowledge.py
+
+| 工具 | HTTP 调用 |
+| --- | --- |
+| `list_knowledge_bases` | `GET /api/v1/knowledge/search?query&page`（给了 `query`）或 `GET /api/v1/knowledge/?page` |
+| `get_knowledge` | `GET /api/v1/knowledge/{id}` |
+| `create_knowledge` | `POST /api/v1/knowledge/create` `{name, description}` |
+| `update_knowledge` | `GET /api/v1/knowledge/{id}` → `POST /api/v1/knowledge/{id}/update` `{name, description}` |
+| `delete_knowledge` | `DELETE /api/v1/knowledge/{id}/delete?confirm_shared=`；`permanent` 时 `POST /api/v1/resources/delete` `{ids:[id], type:"knowledge", permanent:true, confirm_shared}` |
+| `reindex_knowledge` | 分页 `GET /api/v1/knowledge/{id}/files?page&limit=100` → 每文件 `POST /api/v1/knowledge/{id}/file/update` `{file_id}`（timeout 180s） |
+| `list_knowledge_files` | `GET /api/v1/knowledge/{id}/files?page&limit&query&include_content=false[&directory_id]` |
+| `add_file_to_knowledge` | `POST /api/v1/knowledge/{id}/file/add` `{file_id, directory_id, process}` → 轮询 `GET /api/v1/files/{file_id}` |
+| `upload_file_to_knowledge` | `POST /api/v1/files/?process=true&process_in_background=false`（multipart，timeout 180s）→ `POST /api/v1/knowledge/{id}/file/add` → 轮询文件 |
+| `add_text_to_knowledge` | 同上传（内容为 UTF-8 文本）→ `file/add` → 轮询文件 |
+| `remove_file_from_knowledge` | `POST /api/v1/knowledge/{id}/file/remove` `{file_id, confirm_shared}` |
+| `list_directories` | `GET /api/v1/knowledge/{id}/files?page=1&limit=1`（取响应里的 `directories`） |
+| `create_directory` | `POST /api/v1/knowledge/{id}/dirs/create` `{name, parent_id}` |
+| `rename_directory` | `POST /api/v1/knowledge/{id}/dirs/{dir}/update` `{name?, parent_id?}`（`new_parent_id=""` 时发 `parent_id: null`） |
+| `delete_directory` | `DELETE /api/v1/knowledge/{id}/dirs/{dir}/delete?move_files=&confirm_shared=` |
+| `move_files` | 每文件 `POST /api/v1/knowledge/{id}/file/move` `{file_id, directory_id}` |
+| `search_knowledge` | 无范围时分页 `GET /api/v1/knowledge/?page` 收集全部 id → `POST /api/v1/retrieval/query/collection` `{collection_names, query, k, [hybrid]}`（timeout 120s） |
+
+**索引等待（`_wait_for_index`）**：每 0.3s `GET /api/v1/files/{file_id}`，当
+`meta.index_state[<kb_id>].state` ∈ {`completed`, `complete`}，或 `meta.status == "completed"` 且
+`meta.collection_name == <kb_id>` 时视为完成；`failed`/`error` 抛错；`wait_seconds` 到点返回 `indexing`。
+（上传处理本身会把 `data.status` 标成 completed，但只有知识库索引会把 `meta.status` + `meta.collection_name` 设成该知识库。）
+
+### files.py
+
+| 工具 | HTTP 调用 |
+| --- | --- |
+| `list_files` | `GET /api/v1/files/?page&content=false` |
+| `read_file_content` | `GET /api/v1/files/{id}/data/content` → `GET /api/v1/files/{id}`（取文件名） |
+| `delete_file` | `DELETE /api/v1/files/{id}`；`permanent` 时 `POST /api/v1/resources/delete` `{ids:[id], type:"file", permanent:true}` |
+| `list_recycle_bin` | `GET /api/v1/resources/recycle-bin` |
+| `restore_resource` | `POST /api/v1/resources/restore` `{ids:[id], type}` |
+| `purge_resource` | `POST /api/v1/resources/delete` `{ids:[id], type, permanent:true, confirm_shared}` |
+
+### notes.py
+
+| 工具 | HTTP 调用 |
+| --- | --- |
+| `list_notes` | `GET /api/v1/notes/?page`（本地按 `limit` 截断） |
+| `get_note` | `GET /api/v1/notes/{id}` |
+| `create_note` | `POST /api/v1/notes/create` `{title, data:{content:{md}}, meta?}` |
+| `update_note` | `POST /api/v1/notes/{id}/update`（只带给出的字段；`content` 包成 `data.content.md`） |
+| `delete_note` | `DELETE /api/v1/notes/{id}/delete`；`permanent` 时 `POST /api/v1/resources/delete` `{ids:[id], type:"note", permanent:true}` |
+| `search_notes` | `GET /api/v1/notes/search?query&page`（本地按 `limit` 截断） |
+
+笔记正文在 open-webui 里是 `data.content.md`，返回时摊平为 `content_md` 并保留原始 `data`。
+
+### media.py
+
+| 工具 | HTTP 调用 |
+| --- | --- |
+| `transcribe` | `POST /api/v1/audio/transcriptions`（multipart `file`，可选 `language`；timeout = `timeout_seconds` 或配置的 240s） |
+| `list_recordings` | `GET /api/v1/recordings/?offset`（本地按 `limit` ≤50 截断） |
+| `get_recording` | `GET /api/v1/recordings/{id}` |
+| `cancel_recording` | `POST /api/v1/recordings/{id}/cancel` |
+
+### system.py
+
+| 工具 | HTTP 调用 | 后处理 |
+| --- | --- | --- |
+| `list_models` | `GET /api/v1/providers/models?purpose` | 取 `data[]`，整理字段，保留 `errors[]` |
+| `list_provider_connections` | `GET /api/v1/providers/connections` | 只取白名单字段（`config.base_url`、模型列表等），**不返回**凭证 |
+| `get_services_status` | `GET /api/v1/services/status` | `redact_secrets` |
+| `service_control` | `POST /api/v1/services/{service_id}/{action}` | 校验 action ∈ start/stop/restart；`redact_secrets` |
+| `get_retrieval_config` | `GET /api/v1/retrieval/config` | `redact_secrets` |
+
+## 请求处理要点
+
+- **无状态**：`stateless_http=True` + `json_response=True`，每个 POST 自带完整 JSON-RPC，不依赖 session；
+  这也让 hub 侧不需要维持长连接会话。
+- **并发**：uvicorn `limit_concurrency=25`，`ws="none"`，`proxy_headers=False`（不信任 `X-Forwarded-*`），
+  `access_log=False`（日志只留 warning 以上）。
+- **错误语义**：open-webui 的 4xx/5xx 原样透传状态码 + `detail`；超时 408；连接失败 502。
+- **URL 生成**：所有 `url` / `knowledge_url` / `content_url` 都是 `OPENWEBUI_BASE_URL` + UI 路径
+  （`/workspace/knowledge/<id>`、`/notes/<id>`、`/notes/recordings?id=<id>`、`/api/v1/files/<id>/content`），
+  所以 agent 返回给用户的链接取决于 `OPENWEBUI_BASE_URL` 配的是内网地址还是对外地址。
+- **路径约定**：知识库页面 `/workspace/knowledge/<id>`；文件内容要走带鉴权的 `/api/v1/files/<id>/content`
+  （浏览器已登录 cookie 时可用）。
+- **边界**：最小镜像砍掉了 channels / automations / tools / skills / prompts / evaluations / images /
+  calendar / subagents，本服务也刻意不封装它们。
