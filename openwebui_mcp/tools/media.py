@@ -46,7 +46,8 @@ def register(mcp, client, settings) -> None:
         timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Transcribe an audio file (Chinese supported) via open-webui STT.
-        Provide either a server-local `path` or `content_base64` (+ filename).
+        Provide either `content_base64` (+ filename) or a `path` visible to the MCP service
+        process (on the mint systemd unit PrivateTmp=true hides /tmp — prefer base64).
         The Windows ASR model is on-demand: a cold start can take ~50s, hence the 240s timeout."""
         if bool(path) == bool(content_base64):
             raise ValueError("provide exactly one of path or content_base64")

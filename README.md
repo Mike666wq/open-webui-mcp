@@ -70,7 +70,7 @@ MCP 端点 `http://172.24.0.1:18766/mcp`（mint / magpie 容器视角）或 `htt
 | `reindex_knowledge` | `knowledge_id`, `file_ids?` | 逐文件调用 `/file/update` 重建向量，`reindexed`/`failed` |
 | `list_knowledge_files` | `knowledge_id`, `query?`, `directory_id?`, `page=1`, `limit=50` | 文件（含目录路径/状态）+ 目录树 + `total` + `knowledge_url` |
 | `add_file_to_knowledge` | `knowledge_id`, `file_id`, `directory_id?`, `process=true`, `wait_seconds=30` | 挂载已有文件并索引；`indexed`/`state` |
-| `upload_file_to_knowledge` | `knowledge_id`, `filename`, `path?` 或 `content_base64?`, `directory_id?`, `wait_seconds=30` | 上传（`path` 为 **mint 本机路径**）+ 处理 + 索引 |
+| `upload_file_to_knowledge` | `knowledge_id`, `filename`, `content_base64?` 或 `path?`（服务进程可见路径）, `directory_id?`, `wait_seconds=30` | 上传 + 处理 + 索引（外部调用建议 base64） |
 | `add_text_to_knowledge` | `knowledge_id`, `text`, `filename?`, `directory_id?`, `wait_seconds=30` | 文本落成文件并索引；返回 `file_id`/`indexed`/`knowledge_url` |
 | `remove_file_from_knowledge` | `knowledge_id`, `file_id`, `confirm_shared=false` | 解除关联（关联进回收站保留 7 天，不再可检索） |
 | `list_directories` | `knowledge_id` | 全部目录（id/name/parent_id/path） |
@@ -106,7 +106,7 @@ MCP 端点 `http://172.24.0.1:18766/mcp`（mint / magpie 容器视角）或 `htt
 
 | 工具 | 主要参数 | 返回要点 |
 | --- | --- | --- |
-| `transcribe` | `path?`（mint 本机路径）或 `content_base64?` + `filename?`, `language?`, `timeout_seconds?` | `text`（走 `/api/v1/audio/transcriptions`，ASR 冷启动约 50–60s，默认超时 240s） |
+| `transcribe` | `content_base64?` (+`filename?`) 或 `path?`（服务进程可见的本地路径；mint 的 systemd 开了 `PrivateTmp=true`，看不到宿主 `/tmp`，外部调用请用 base64）, `language?`, `timeout_seconds?` | `text`（走 `/api/v1/audio/transcriptions`，ASR 冷启动约 50–60s，默认超时 240s） |
 | `list_recordings` | `offset=0`, `limit=20` | 录音任务摘要 + `url`（`/notes/recordings?id=<id>`） |
 | `get_recording` | `recording_id` | 任务详情（chunks/error/config）、`note_url` |
 | `cancel_recording` | `recording_id` | 取消排队/运行中的转写任务 |
