@@ -1,4 +1,4 @@
-# 工具参考（38 个）
+# 工具参考（41 个）
 
 所有工具通过 MCP `tools/call` 调用，返回单个 JSON 对象（FastMCP 会包成 `content[0].text`）。
 经 hub 调用时工具名带前缀 `openwebui__`（如 `openwebui__search_knowledge`）；本文用不带前缀的名字。
@@ -21,7 +21,7 @@
 
 ---
 
-## 知识库（17）
+## 知识库（20）
 
 ### `list_knowledge_bases`
 列出知识库，可按名称/描述搜索。
@@ -229,20 +229,33 @@
 返回：`{knowledge_id, directory_id, moved: [...], failed: [{file_id, error}]}`。
 
 ### `search_knowledge`
-RAG 检索知识库，返回带分数和跳转链接的 chunk。
+检索知识库：语义（RAG）/ 关键词 grep / 混合；支持按文件、目录、文件名过滤和翻页。
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `query` | string | — | 必填，非空 |
 | `knowledge_ids` | string[]? | `null` | 限定这些知识库 |
 | `collection` | string? | `null` | 单个知识库/collection id（`knowledge_ids` 优先） |
-| `top_k` | int | `5` | 1–50 |
-| `hybrid` | bool? | `null` | 不传用服务端默认 |
+| `top_k` | int | `5` | 1–50（每页条数） |
+| `hybrid` | bool? | `null` | 不传用服务端默认（仅 semantic 模式透传） |
+| `mode` | string | `"semantic"` | `semantic` / `keyword` / `hybrid` |
+| `file_ids` | string[]? | `null` | 只在这些文件内检索（客户端按 `metadata.file_id` 过滤） |
+| `file_id` | string? | `null` | 单个文件过滤（等价于 `file_ids=[file_id]`） |
+| `directory_id` | string? | `null` | 限定目录（含子目录；`""` = 根目录；省略 = 全部） |
+| `filename_contains` | string? | `null` | 文件名包含该子串（不区分大小写） |
+| `offset` | int | `0` | 结果偏移，翻页 |
 
 `knowledge_ids` 和 `collection` 都不给时自动分页拉全部知识库 id 一起查（最多 50 页）。
-检索请求超时 120s。
+检索请求超时 120s。语义模式带过滤时会多取一些候选（`k=min(50,(top_k+offset)*3)`）再本地过滤。
+注意：`k` 越大 open-webui 检索越慢（实测 k=5 约 9s、k=50 约 78s）。
 
-返回：`{query, collections: [...], top_k, count, results: [...]}`，每条结果：
+`mode="keyword"`：在服务端对文件正文（pptx/docx/pdf 已抽文本）逐行匹配 `query` 子串，
+返回 `via="keyword"` 的结果（`text` 为带上下文的片段、`line_number`、`char_offset`、`match`）。
+`mode="hybrid"`：语义结果在前 + 关键词命中在后（各自带 `via`）。
+
+返回：`{query, mode, collections: [...], top_k, offset, count, has_more, next_offset, results: [...]}`。
+
+语义结果字段：
 
 | 字段 | 说明 |
 | --- | --- |
@@ -252,11 +265,91 @@ RAG 检索知识库，返回带分数和跳转链接的 chunk。
 | `knowledge_id` | 所属知识库 id |
 | `score` | `round(1 - distance, 4)`，越大越相关 |
 | `distance` | 原始距离 |
+| `chunk_start_index` | chunk 在文件抽取正文里的起始字符偏移（`metadata.start_index`） |
+| `chunk_char_length` | 该 chunk 的字符数 |
+| `chunk_hash` | `metadata._chunk_hash` |
+| `via` | `"semantic"` / `"keyword"` |
 | `url` | 知识库页面链接 |
 | `content_url` | 原文件内容接口链接 |
 
+关键词结果额外带：`line` / `line_number` / `char_offset` / `match_offset` / `match` / `page`（pptx/pdf 的页号）。
+关键词模式翻页看 `has_more` / `next_offset`；语义模式的 `offset` 是客户端切片，`has_more` 以实际取回条数为准。
+
 ```json
 {"query": "三次握手为什么三次", "top_k": 2}
+{"query": "中断", "knowledge_ids": ["..."], "mode": "keyword", "top_k": 20}
+```
+
+### `read_knowledge_file_chunks`
+把文件正文切成顺序文本 chunk 分页读取（open-webui 没有暴露已存的向量 chunk，这里是按
+`chunk_size`/`overlap` 对抽取正文做固定大小分段；语义 chunk 请用 `search_knowledge`）。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | — | 必填 |
+| `offset_chunk` | int | `0` | 从第几个 chunk 开始 |
+| `limit_chunk` | int | `10` | 本页 chunk 数（1–50） |
+| `chunk_size` | int | `1000` | 每块字符数（200–4000） |
+| `overlap` | int | `100` | 相邻块重叠字符数（< chunk_size） |
+
+返回：`{file_id, filename, kind, total_length, chunk_size, overlap, total_chunks, offset_chunk, count,
+has_more, next_offset_chunk, pages, chunks: [{index, char_start, char_end, page, text}]}`。
+`pages` 是 pptx 幻灯片 / pdf 页的字符范围（`{page, start, end, chars}`），`page` 为 chunk 起始所在页。
+
+### `grep_knowledge`
+服务端关键词 / 正则 grep 知识库文件（不下载整个文件），返回命中的文件、行号、位置与上下文。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `pattern` | string | — | 必填；关键词或正则 |
+| `knowledge_id` | string? | `null` | 限定知识库（省略且无 `file_ids` = 全部知识库） |
+| `directory_id` | string? | `null` | 限定目录（含子目录；`""` = 根目录） |
+| `file_ids` | string[]? | `null` | 直接指定文件列表 |
+| `file_id` | string? | `null` | 单个文件（等价于 `file_ids=[file_id]`） |
+| `is_regex` | bool | `false` | `true` 按正则匹配（无效正则报错） |
+| `case_sensitive` | bool | `false` | 区分大小写 |
+| `context_lines` | int | `1` | 上下文行数（0–5） |
+| `max_results` | int | `50` | 每页最多命中（1–500） |
+| `offset` | int | `0` | 命中偏移，翻页 |
+| `recursive` | bool | `true` | 目录过滤是否含子目录 |
+
+返回：`{pattern, is_regex, case_sensitive, knowledge_id, directory_id, files_in_scope, files_scanned,
+files_skipped, skipped[], total_matches, offset, count, max_results, has_more, next_offset,
+matches: [{file_id, filename, knowledge_id, directory_id, kind, page, line_number, char_offset,
+match_offset, match, line, context}]}`。
+`char_offset` 是该行在抽取正文里的起始偏移，`match_offset` 是命中字符偏移；`page` 为 pptx/pdf 页号。
+抽取失败的单个文件不中断搜索，记入 `skipped`（最多列 20 个）；正文短时缓存（约 10 分钟）加速重复 grep。
+
+```json
+{"pattern": "中断", "knowledge_id": "<kb>", "max_results": 50}
+{"pattern": "(定时器|外部)中断", "knowledge_id": "<kb>", "is_regex": true}
+```
+
+### `read_knowledge_files`
+批量读取多个文件（`file_ids`）或一个知识库目录下的文件；带总字符预算和可续传游标。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `file_ids` | string[]? | `null` | 指定文件（按给定顺序）；与 `knowledge_id` 二选一 |
+| `knowledge_id` | string? | `null` | 读取该库文件（按文件名排序） |
+| `directory_id` | string? | `null` | 仅 `knowledge_id` 模式：限定目录（`""` = 根，含子目录） |
+| `recursive` | bool | `true` | 目录过滤是否含子目录 |
+| `cursor` | string\|int | `0` | `"N"` 下一个文件下标，或 `"N:offset"` 文件 N 的字符偏移；把上次的 `next_cursor` 原样传回 |
+| `max_files` | int | `10` | 本次最多读几个文件（1–50） |
+| `offset` | int | `0` | 起始文件的字符偏移 |
+| `limit` | int | `8000` | 单个文件本次最多返回字符（≤200000） |
+| `max_total_chars` | int | `50000` | 本次总字符预算（≤500000），用完即停在 `next_cursor` |
+
+返回：`{scope, knowledge_id, directory_id, files_in_scope, cursor, next_cursor, has_more, count, max_files,
+max_total_chars, total_chars, errors[], items: [{file_id, filename, knowledge_id, directory_id, kind,
+content, offset, length, total_length, has_more, next_offset}]}`。
+单个文件被 `limit` 截断时该项 `has_more=true` / `next_offset` 指示续读位置（可再调
+`read_file_content` 或 `read_knowledge_files`），批量流程继续读下一个文件；被总预算截断时
+`next_cursor="N:offset"`，下一次调用从该文件该偏移继续。
+
+```json
+{"knowledge_id": "<kb>", "directory_id": "<dir>", "max_files": 6, "limit": 8000}
+{"file_ids": ["f1", "f2"], "max_files": 2}
 ```
 
 ---
@@ -274,14 +367,27 @@ RAG 检索知识库，返回带分数和跳转链接的 chunk。
 `content_url`）、`total`、`page`。
 
 ### `read_file_content`
-读取文件的抽取正文。
+读取文件正文（带 `offset` / `limit` 光标分页），支持纯文本 / markdown 与 pptx / docx / pdf 服务端文本抽取。
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `file_id` | string | — | 必填 |
-| `max_chars` | int | `100000` | 超过会截断 |
+| `offset` | int | `0` | 起始字符偏移 |
+| `limit` | int? | `20000` | 本次返回字符数（1–200000） |
+| `max_chars` | int? | `null` | 兼容旧参数；`limit` 未给时作为 `limit` |
 
-返回：`{file_id, filename, content, length, truncated, content_url}`。
+返回：`{file_id, filename, kind, content, offset, length, total_length, has_more, next_offset, truncated,
+pages, page, content_url}`。
+
+- `kind`：`markdown` / `text` / `pptx` / `docx` / `pdf`；`pptx` 正文按 `--- slide N ---` 分段，
+  `pdf` 按 `--- page N ---` 分段，`pages[]` 给出每页 `{page, start, end, chars}` 字符范围。
+- `pptx` 用 `zipfile` + XML 解析每页 `<a:t>` 文本（不依赖重库）；`docx` 解析 `word/document.xml`；
+  `pdf` 用 `pypdf` 抽文本（扫描件无文字层时报错 `pdf has no extractable text`）。
+- 纯文本优先走 open-webui `/data/content`，失败回退下载原文按 UTF-8 解码。
+- 不支持的二进制（zip / xlsx / doc / ppt / 图片 / 音视频等）报 `binary file not readable: <name> (<type>)`，
+  不会把二进制塞回调用方。
+- 抽取结果在服务端短时缓存（约 10 分钟，按 file id + 元数据指纹），重复读 / grep 不再下载或解析。
+- `max_chars` 截断时 `truncated=true`；`has_more` 为 `true` 时用 `next_offset` 继续读。
 
 ### `delete_file`
 删除文件（默认回收站；`permanent=true` 再永久清除）。

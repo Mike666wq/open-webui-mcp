@@ -1,0 +1,452 @@
+"""Server-side reading, paging, chunking and keyword search over knowledge-base files.
+
+Design rule: the caller gets snippets with positions and a resumable cursor — never a
+whole multi-megabyte deck. Extraction happens on the server (see ../filetext.py).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from typing import Any
+
+from ..filetext import (
+    MAX_READ_LIMIT,
+    chunk_spans,
+    extract_document,
+    find_line_matches,
+    get_file_meta,
+)
+
+GREP_CONCURRENCY = 4
+
+
+def _target_from_kb_item(knowledge_id: str, item: dict[str, Any]) -> dict[str, Any]:
+    meta = item.get("meta") or {}
+    return {
+        "file_id": item.get("id") or item.get("file_id"),
+        "filename": item.get("filename") or meta.get("name"),
+        "knowledge_id": knowledge_id,
+        "directory_id": item.get("directory_id") or None,
+        "size": meta.get("size"),
+    }
+
+
+async def _directory_scope(
+    client, knowledge_id: str, directory_id: str | None, recursive: bool
+) -> set[str | None] | None:
+    """Return the set of allowed directory ids (None = root), or None for 'all'."""
+    if directory_id is None:
+        return None
+    if directory_id == "":
+        return {None}
+    allowed: set[str | None] = {directory_id}
+    if not recursive:
+        return allowed
+    try:
+        res = await client.get(
+            f"/api/v1/knowledge/{knowledge_id}/files",
+            params={"page": 1, "limit": 1},
+        )
+        dirs = res.get("directories") or []
+    except Exception:
+        dirs = []
+    children: dict[str | None, list[str]] = {}
+    for d in dirs:
+        did = d.get("id")
+        if did:
+            children.setdefault(d.get("parent_id") or None, []).append(did)
+    stack = [directory_id]
+    while stack:
+        cur = stack.pop()
+        for child in children.get(cur, []):
+            if child not in allowed:
+                allowed.add(child)
+                stack.append(child)
+    return allowed
+
+
+async def kb_targets(
+    client,
+    knowledge_id: str,
+    directory_id: str | None = None,
+    *,
+    recursive: bool = True,
+) -> list[dict[str, Any]]:
+    """All files of a knowledge base, optionally limited to one directory (incl. children)."""
+    from .knowledge import _kb_files_all
+
+    items = await _kb_files_all(client, knowledge_id)
+    allowed = await _directory_scope(client, knowledge_id, directory_id, recursive)
+    out: list[dict[str, Any]] = []
+    for it in items:
+        if not it.get("id"):
+            continue
+        if allowed is not None and (it.get("directory_id") or None) not in allowed:
+            continue
+        out.append(_target_from_kb_item(knowledge_id, it))
+    return out
+
+
+async def targets_for_file_ids(
+    client, file_ids: list[str], knowledge_id: str | None = None
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for fid in file_ids:
+        meta = await get_file_meta(client, fid)
+        m = meta.get("meta") if isinstance(meta.get("meta"), dict) else {}
+        out.append(
+            {
+                "file_id": fid,
+                "filename": meta.get("filename") or m.get("name"),
+                "knowledge_id": knowledge_id,
+                "directory_id": None,
+                "size": m.get("size"),
+            }
+        )
+    return out
+
+
+async def all_kb_ids(client) -> list[str]:
+    names: list[str] = []
+    page = 1
+    while True:
+        res = await client.get("/api/v1/knowledge/", params={"page": page})
+        batch = res.get("items") or []
+        names.extend(kb["id"] for kb in batch if kb.get("id"))
+        if not batch or len(names) >= int(res.get("total") or 0) or page >= 50:
+            break
+        page += 1
+    return names
+
+
+def compile_pattern(pattern: str, *, is_regex: bool, case_sensitive: bool) -> re.Pattern[str]:
+    flags = 0 if case_sensitive else re.IGNORECASE
+    if is_regex:
+        try:
+            return re.compile(pattern, flags)
+        except re.error as exc:
+            raise ValueError(f"invalid regular expression: {exc}") from exc
+    return re.compile(re.escape(pattern), flags)
+
+
+async def grep_targets(
+    client,
+    targets: list[dict[str, Any]],
+    pattern: str,
+    *,
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    context_lines: int = 1,
+    max_results: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Grep extracted text of the given targets (server-side)."""
+    if not pattern:
+        raise ValueError("pattern must not be empty")
+    max_results = max(1, min(int(max_results), 500))
+    offset = max(0, int(offset))
+    context_lines = max(0, min(int(context_lines), 5))
+    regex = compile_pattern(pattern, is_regex=is_regex, case_sensitive=case_sensitive)
+
+    sem = asyncio.Semaphore(GREP_CONCURRENCY)
+
+    async def scan(t: dict[str, Any]):
+        async with sem:
+            try:
+                doc = await extract_document(
+                    client, t["file_id"], filename=t.get("filename"), size=t.get("size")
+                )
+                return t, doc, None
+            except Exception as exc:  # keep going; report per-file failure
+                return t, None, str(exc)
+
+    scanned = await asyncio.gather(*(scan(t) for t in targets))
+
+    matches: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    scanned_ok = 0
+    for t, doc, err in scanned:
+        if doc is None:
+            if len(skipped) < 20:
+                skipped.append(
+                    {"file_id": t.get("file_id"), "filename": t.get("filename"), "error": err}
+                )
+            continue
+        scanned_ok += 1
+        found = find_line_matches(
+            doc.text,
+            regex,
+            max_matches=offset + max_results + 1,
+            context_lines=context_lines,
+        )
+        for f in found:
+            matches.append(
+                {
+                    "file_id": t.get("file_id"),
+                    "filename": t.get("filename") or doc.filename,
+                    "knowledge_id": t.get("knowledge_id"),
+                    "directory_id": t.get("directory_id"),
+                    "kind": doc.kind,
+                    "page": doc.page_at(f["char_offset"]),
+                    **f,
+                }
+            )
+    total = len(matches)
+    page_matches = matches[offset:offset + max_results]
+    has_more = total > offset + max_results
+    return {
+        "pattern": pattern,
+        "is_regex": is_regex,
+        "case_sensitive": case_sensitive,
+        "files_scanned": scanned_ok,
+        "files_skipped": len(targets) - scanned_ok,
+        "skipped": skipped,
+        "total_matches": total,
+        "offset": offset,
+        "count": len(page_matches),
+        "max_results": max_results,
+        "has_more": has_more,
+        "next_offset": offset + max_results if has_more else None,
+        "matches": page_matches,
+    }
+
+
+def register(mcp, client) -> None:
+    @mcp.tool()
+    async def read_knowledge_file_chunks(
+        file_id: str,
+        offset_chunk: int = 0,
+        limit_chunk: int = 10,
+        chunk_size: int = 1000,
+        overlap: int = 100,
+    ) -> dict[str, Any]:
+        """Read a file (knowledge base or file store) as sequential text chunks with positions.
+
+        Use this instead of pulling a whole file: it returns chunks [offset_chunk,
+        offset_chunk+limit_chunk) with index, char_start/char_end and a next_offset_chunk
+        cursor. Works for markdown/text and for pptx/docx/pdf (text extracted server-side,
+        with slide/page numbers). open-webui does not expose stored vector chunks, so
+        chunks here are a fixed-size segmentation of the extracted text.
+        """
+        offset_chunk = max(0, int(offset_chunk))
+        limit_chunk = max(1, min(int(limit_chunk), 50))
+        chunk_size = max(200, min(int(chunk_size), 4000))
+        overlap = max(0, min(int(overlap), chunk_size - 1))
+        doc = await extract_document(client, file_id)
+        spans = chunk_spans(doc.total_length, chunk_size, overlap)
+        selected = spans[offset_chunk:offset_chunk + limit_chunk]
+        items = [
+            {
+                "index": i,
+                "char_start": start,
+                "char_end": end,
+                "page": doc.page_at(start),
+                "text": doc.text[start:end],
+            }
+            for i, (start, end) in enumerate(selected, start=offset_chunk)
+        ]
+        next_offset = offset_chunk + len(selected)
+        has_more = next_offset < len(spans)
+        return {
+            "file_id": file_id,
+            "filename": doc.filename,
+            "kind": doc.kind,
+            "total_length": doc.total_length,
+            "chunk_size": chunk_size,
+            "overlap": overlap,
+            "total_chunks": len(spans),
+            "offset_chunk": offset_chunk,
+            "count": len(items),
+            "has_more": has_more,
+            "next_offset_chunk": next_offset if has_more else None,
+            "pages": doc.page_spans_json(),
+            "chunks": items,
+        }
+
+    @mcp.tool()
+    async def grep_knowledge(
+        pattern: str,
+        knowledge_id: str | None = None,
+        directory_id: str | None = None,
+        file_ids: list[str] | None = None,
+        file_id: str | None = None,
+        is_regex: bool = False,
+        case_sensitive: bool = False,
+        context_lines: int = 1,
+        max_results: int = 50,
+        offset: int = 0,
+        recursive: bool = True,
+    ) -> dict[str, Any]:
+        """Keyword or regex grep inside knowledge base files (server-side), returning
+        file_id / filename / line_number / char_offset / match / line / context.
+
+        Use this to find where a term appears across many files without downloading them.
+        Scope: file_ids (explicit list), or knowledge_id (optionally narrowed by
+        directory_id; "" = root, recursive=true includes subdirectories), or all
+        knowledge bases when both are omitted. Paginate with offset + max_results
+        (has_more / next_offset). pptx/docx/pdf are text-extracted server-side and cached.
+        """
+        if not pattern:
+            raise ValueError("pattern must not be empty")
+        if file_id and not file_ids:
+            file_ids = [file_id]
+        elif file_id and file_ids and file_id not in file_ids:
+            file_ids = list(file_ids) + [file_id]
+        targets: list[dict[str, Any]] = []
+        if file_ids:
+            targets = await targets_for_file_ids(client, file_ids, knowledge_id)
+        elif knowledge_id:
+            targets = await kb_targets(
+                client, knowledge_id, directory_id, recursive=recursive
+            )
+        else:
+            for kb_id in await all_kb_ids(client):
+                targets.extend(
+                    await kb_targets(client, kb_id, directory_id, recursive=recursive)
+                )
+        out = await grep_targets(
+            client,
+            targets,
+            pattern,
+            is_regex=is_regex,
+            case_sensitive=case_sensitive,
+            context_lines=context_lines,
+            max_results=max_results,
+            offset=offset,
+        )
+        out.update(
+            {
+                "knowledge_id": knowledge_id,
+                "directory_id": directory_id,
+                "files_in_scope": len(targets),
+            }
+        )
+        return out
+
+    @mcp.tool()
+    async def read_knowledge_files(
+        file_ids: list[str] | None = None,
+        knowledge_id: str | None = None,
+        directory_id: str | None = None,
+        recursive: bool = True,
+        cursor: str | int = 0,
+        max_files: int = 10,
+        offset: int = 0,
+        limit: int = 8000,
+        max_total_chars: int = 50000,
+    ) -> dict[str, Any]:
+        """Batch-read several files (or a knowledge directory) in one call with budget
+        protection and a resumable cursor.
+
+        Choose a scope: file_ids=[...] (explicit, in order) OR knowledge_id
+        (+ optional directory_id: "" = root; recursive=true includes subdirectories).
+        Reads up to max_files files starting at `cursor`, each returning up to `limit`
+        chars from `offset`, stopping when max_total_chars is reached. Returns items with
+        content/kind/total_length/has_more/next_offset and `next_cursor` for the next call
+        (may be "<file>:<char offset>" when a file was cut mid-way — pass it back as-is).
+        """
+        max_files = max(1, min(int(max_files), 50))
+        limit = max(1, min(int(limit), MAX_READ_LIMIT))
+        max_total_chars = max(1, min(int(max_total_chars), 500000))
+        offset = max(0, int(offset))
+
+        if file_ids:
+            targets = await targets_for_file_ids(client, file_ids, knowledge_id)
+            scope = "file_ids"
+        elif knowledge_id:
+            targets = await kb_targets(
+                client, knowledge_id, directory_id, recursive=recursive
+            )
+            targets.sort(key=lambda t: (t.get("filename") or "", t.get("file_id") or ""))
+            scope = "knowledge"
+        else:
+            raise ValueError("provide file_ids or knowledge_id")
+
+        # cursor: "<int>" (file index) or "<int>:<char offset>"
+        cur = str(cursor).strip() if not isinstance(cursor, int) else str(cursor)
+        if ":" in cur:
+            idx_s, off_s = cur.split(":", 1)
+            try:
+                idx, char_off = int(idx_s), int(off_s)
+            except ValueError:
+                raise ValueError("invalid cursor (expected N or N:offset)") from None
+        else:
+            try:
+                idx, char_off = int(cur), 0
+            except ValueError:
+                raise ValueError("invalid cursor (expected N or N:offset)") from None
+        if idx < 0 or char_off < 0:
+            raise ValueError("cursor must not be negative")
+
+        items: list[dict[str, Any]] = []
+        used = 0
+        errors: list[dict[str, Any]] = []
+        next_cursor: str | None = None
+        total = len(targets)
+        i = idx
+        while len(items) < max_files:
+            if i >= total:
+                break
+            remaining_budget = max_total_chars - used
+            if remaining_budget <= 0:
+                next_cursor = f"{i}:{char_off}" if char_off else str(i)
+                break
+            t = targets[i]
+            try:
+                doc = await extract_document(
+                    client, t["file_id"], filename=t.get("filename"), size=t.get("size")
+                )
+            except Exception as exc:
+                errors.append(
+                    {"file_id": t.get("file_id"), "filename": t.get("filename"), "error": str(exc)}
+                )
+                i += 1
+                char_off = 0
+                continue
+            start = char_off if i == idx else 0
+            take = min(limit, remaining_budget)
+            content = doc.text[start:start + take]
+            end = start + len(content)
+            file_has_more = end < doc.total_length
+            items.append(
+                {
+                    "file_id": t.get("file_id"),
+                    "filename": t.get("filename") or doc.filename,
+                    "knowledge_id": t.get("knowledge_id"),
+                    "directory_id": t.get("directory_id"),
+                    "kind": doc.kind,
+                    "content": content,
+                    "offset": start,
+                    "length": len(content),
+                    "total_length": doc.total_length,
+                    "has_more": file_has_more,
+                    "next_offset": end if file_has_more else None,
+                }
+            )
+            used += len(content)
+            if file_has_more and (len(content) >= remaining_budget or take < limit):
+                # the global char budget cut this file: resume from its next_offset
+                next_cursor = f"{i}:{end}" if end > 0 else str(i + 1)
+                break
+            i += 1
+            char_off = 0
+
+        if next_cursor is None and i < total:
+            next_cursor = str(i)
+
+        return {
+            "scope": scope,
+            "knowledge_id": knowledge_id,
+            "directory_id": directory_id,
+            "files_in_scope": total,
+            "cursor": cur,
+            "next_cursor": next_cursor,
+            "has_more": next_cursor is not None,
+            "count": len(items),
+            "max_files": max_files,
+            "max_total_chars": max_total_chars,
+            "total_chars": used,
+            "errors": errors,
+            "items": items,
+        }

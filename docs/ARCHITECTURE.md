@@ -39,6 +39,8 @@
 | `openwebui_mcp/__main__.py` | `uvicorn.run(app, host, port, proxy_headers=False, access_log=False, ws="none", limit_concurrency=25, log_level="warning")`。 |
 | `openwebui_mcp/tools/__init__.py` | `register_all(mcp, client, settings)` 按组注册。 |
 | `openwebui_mcp/tools/common.py` | `redact_secrets()`：键名按非字母数字切词后含 `key`/`token`/`secret`/`password`/`passwd`/`credential(s)`/`authorization` 的标量值替换为 `***`（递归 dict/list）；`trim_text()` 截断并返回 `truncated`。 |
+| `openwebui_mcp/filetext.py` | 服务端文本抽取 + 短时缓存（10 分钟、按 file id 存最新版本）：pptx 用 `zipfile`+XML 按幻灯片抽 `<a:t>`；docx 解析 `word/document.xml`；pdf 用 `pypdf` 按页抽文本（无文字层报错）；纯文本走 `/data/content` 并回退原文；不支持的二进制抛 `binary file not readable`。另有 `chunk_spans()` / `find_line_matches()` 供分段与 grep。 |
+| `openwebui_mcp/tools/knowledge_read.py` | 知识库阅读工具（3 个）：`read_knowledge_file_chunks`、`grep_knowledge`、`read_knowledge_files`；解析目录范围（递归子目录）、并发（4）抽取、游标翻页。 |
 
 ## 工具 → open-webui HTTP API 映射
 
@@ -64,19 +66,27 @@
 | `rename_directory` | `POST /api/v1/knowledge/{id}/dirs/{dir}/update` `{name?, parent_id?}`（`new_parent_id=""` 时发 `parent_id: null`） |
 | `delete_directory` | `DELETE /api/v1/knowledge/{id}/dirs/{dir}/delete?move_files=&confirm_shared=` |
 | `move_files` | 每文件 `POST /api/v1/knowledge/{id}/file/move` `{file_id, directory_id}` |
-| `search_knowledge` | 无范围时分页 `GET /api/v1/knowledge/?page` 收集全部 id → `POST /api/v1/retrieval/query/collection` `{collection_names, query, k, [hybrid]}`（timeout 120s） |
+| `search_knowledge` | 无范围时分页 `GET /api/v1/knowledge/?page` 收集全部 id → 语义：`POST /api/v1/retrieval/query/collection` `{collection_names, query, k, [hybrid]}`（timeout 120s，带过滤时 k 放大到 `(top_k+offset)*3` ≤50 后本地过滤 `metadata.file_id` / `filename_contains`）；关键词/混合：复用 `knowledge_read.grep_targets`。metadata 只读 `start_index` / `_chunk_hash`，不重查 chunk |
 
 **索引等待（`_wait_for_index`）**：每 0.3s `GET /api/v1/files/{file_id}`，当
 `meta.index_state[<kb_id>].state` ∈ {`completed`, `complete`}，或 `meta.status == "completed"` 且
 `meta.collection_name == <kb_id>` 时视为完成；`failed`/`error` 抛错；`wait_seconds` 到点返回 `indexing`。
 （上传处理本身会把 `data.status` 标成 completed，但只有知识库索引会把 `meta.status` + `meta.collection_name` 设成该知识库。）
 
+### knowledge_read.py
+
+| 工具 | 数据来源 |
+| --- | --- |
+| `read_knowledge_file_chunks` | `filetext.extract_document(file_id)` → `chunk_spans` 按 `chunk_size/overlap` 分段分页 |
+| `grep_knowledge` | `GET /api/v1/knowledge/{id}/files?page&limit=100`（或 `GET /api/v1/knowledge/{id}/files?page=1&limit=1` 取目录树）+ `GET /api/v1/files/{id}` 元数据 → 并发（4）`extract_document` → `find_line_matches` |
+| `read_knowledge_files` | 同上取目标文件列表（或按 `file_ids` 逐个 `GET /api/v1/files/{id}`），按游标/字符预算逐文件切片 |
+
 ### files.py
 
 | 工具 | HTTP 调用 |
 | --- | --- |
 | `list_files` | `GET /api/v1/files/?page&content=false` |
-| `read_file_content` | `GET /api/v1/files/{id}/data/content` → `GET /api/v1/files/{id}`（取文件名） |
+| `read_file_content` | `filetext.extract_document(file_id)`：纯文本 `GET /api/v1/files/{id}/data/content`（回退 `GET .../content`）；pptx/docx/pdf `GET /api/v1/files/{id}/content` 取原文服务端抽取；`GET /api/v1/files/{id}` 取文件名/内容类型 |
 | `delete_file` | `DELETE /api/v1/files/{id}`；`permanent` 时 `POST /api/v1/resources/delete` `{ids:[id], type:"file", permanent:true}` |
 | `list_recycle_bin` | `GET /api/v1/resources/recycle-bin` |
 | `restore_resource` | `POST /api/v1/resources/restore` `{ids:[id], type}` |

@@ -6,16 +6,17 @@
 通过 **MCP（Streamable HTTP）** 暴露给外部 AI agent（Alma / Claude Code / Codex 等），相当于给精简镜像
 挂上一个「外挂的数据库 + 操作台」。每个实体返回里都带 open-webui UI 的可访问 URL，agent 给出链接即可直接点开查看。
 
-- **38 个工具**，按 5 组注册：知识库、文件与回收站、笔记、录音/转写、模型与服务
+- **41 个工具**，按 5 组注册：知识库、文件与回收站、笔记、录音/转写、模型与服务
+- **在线查看 / 检索**：分段读（offset/limit）、批量读（游标 + 字符预算）、chunk 分页、服务端关键词 / 正则 grep；pptx（按幻灯片）/ docx / pdf（按页）在服务端抽取文本，不把整份二进制丢回调用方
 - **无状态 Streamable HTTP**（FastMCP，`/mcp`），`Authorization: Bearer` 鉴权，拒绝浏览器 `Origin`
-- 纯 Python 3.11+，依赖只有 `mcp`、`httpx`、`uvicorn`
-- 单测 29 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例
+- 纯 Python 3.11+，依赖 `mcp`、`httpx`、`uvicorn`、`pypdf`
+- 单测 42 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/TOOLS.md](docs/TOOLS.md) | 38 个工具逐个说明：参数表、返回值、调用示例 |
+| [docs/TOOLS.md](docs/TOOLS.md) | 41 个工具逐个说明：参数表、返回值、调用示例 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 工具 → open-webui HTTP API 的映射、请求链路、错误处理 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署（systemd）、目录与权限、升级、回滚、token 轮换 |
 | [docs/VERIFICATION-20261216.md](docs/VERIFICATION-20261216.md) | 上线验证记录（hub 联调、CRUD、转写、清理） |
@@ -53,9 +54,11 @@ openwebui_mcp/
   client.py         带 Bearer 的 httpx 异步客户端（保留 detail、超时映射 408、连接失败 502）
   server.py         FastMCP 构建 + BearerGuard 中间件
   __main__.py       uvicorn 入口（0.0.0.0:18766，proxy_headers=False，access_log=False）
+  filetext.py       服务端文本抽取（pptx/docx/pdf/纯文本）+ 短时缓存 + chunk/行匹配工具
   tools/
     common.py       redact_secrets / trim_text
     knowledge.py    知识库 + 目录 + 检索（17 个工具）
+    knowledge_read.py  分段/批量读、chunk、grep（3 个工具）
     files.py        文件与回收站（6 个）
     notes.py        笔记（6 个）
     media.py        转写与录音任务（4 个）
@@ -64,11 +67,11 @@ deploy/open-webui-mcp.service   systemd unit（最小权限加固）
 tests/                          pytest（mock 全部 HTTP）
 ```
 
-## 工具一览（38 个）
+## 工具一览（41 个）
 
 > 完整参数表、返回值与示例见 [docs/TOOLS.md](docs/TOOLS.md)。
 
-### 知识库（17）
+### 知识库（20）
 
 | 工具 | 作用 |
 | --- | --- |
@@ -88,14 +91,17 @@ tests/                          pytest（mock 全部 HTTP）
 | `rename_directory` | 改名 / 移动目录（`new_parent_id=""` 移到根） |
 | `delete_directory` | 删除目录（默认把文件移到父级） |
 | `move_files` | 批量移动文件到目录 |
-| `search_knowledge` | RAG 检索：`text` / `filename` / `file_id` / `score` / `url` / `content_url` |
+| `search_knowledge` | 检索：`mode=semantic\|keyword\|hybrid`，可按 `file_ids` / `directory_id` / `filename_contains` 过滤，`offset` 翻页；结果带 chunk 位置（`chunk_start_index`）或行号 |
+| `read_knowledge_file_chunks` | 把文件正文按固定大小切成 chunk 分页读（`offset_chunk` / `limit_chunk` / `chunk_size` / `overlap`），每块带 `char_start` / `char_end` / `page` |
+| `grep_knowledge` | 服务端关键词 / 正则 grep 知识库（或 `file_ids`）：返回 `file_id` / `filename` / `line_number` / `char_offset` / `match` / `line` / `context`，可 `offset` 翻页 |
+| `read_knowledge_files` | 批量读（`file_ids` 或 `knowledge_id`+`directory_id`）：游标 `cursor`（`"N"` 或 `"N:offset"`）+ `max_files` + `max_total_chars` 预算保护 |
 
 ### 文件与回收站（6）
 
 | 工具 | 作用 |
 | --- | --- |
 | `list_files` | 文件列表（50/页，仅元数据） |
-| `read_file_content` | 读取抽取出的正文（可截断，带 `truncated` 标志） |
+| `read_file_content` | 读正文（`offset` / `limit` 分页，返回 `total_length` / `has_more` / `next_offset`）；pptx/docx/pdf 服务端抽文本，按幻灯片/页分段；不支持的二进制报 `binary file not readable` |
 | `delete_file` | 删除文件（默认回收站；`permanent=true` 永久清除） |
 | `list_recycle_bin` | 回收站条目（类型、过期时间、是否可恢复） |
 | `restore_resource` | 恢复回收站条目（`file` / `note` / `knowledge` / …） |

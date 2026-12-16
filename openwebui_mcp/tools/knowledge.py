@@ -558,12 +558,35 @@ def register(mcp, client) -> None:
         collection: str | None = None,
         top_k: int = 5,
         hybrid: bool | None = None,
+        mode: str = "semantic",
+        file_ids: list[str] | None = None,
+        file_id: str | None = None,
+        directory_id: str | None = None,
+        filename_contains: str | None = None,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """RAG search across knowledge bases. Returns chunks with filename, score and jump links.
-        If neither knowledge_ids nor collection is given, searches all knowledge bases."""
+        """Search knowledge bases: semantic RAG search, keyword/grep search, or both.
+
+        mode="semantic": vector search (default). mode="keyword": server-side keyword /
+        substring search (use grep_knowledge for regex / context lines). mode="hybrid":
+        semantic results + keyword matches. Filter by file (file_id or file_ids=[...]),
+        directory_id (omit = all; "" = root; includes subdirectories) and
+        filename_contains (filename substring). top_k (1..50) is the page size; use offset
+        to page through results. Semantic results include chunk_start_index (char offset of
+        the chunk in the file), chunk_char_length and chunk_hash; keyword results include
+        line_number/char_offset. If neither knowledge_ids nor collection is given, searches
+        all knowledge bases."""
         if not query.strip():
             raise ValueError("query must not be empty")
+        mode = (mode or "semantic").lower()
+        if mode not in ("semantic", "keyword", "hybrid"):
+            raise ValueError("mode must be one of: semantic, keyword, hybrid")
+        if file_id and not file_ids:
+            file_ids = [file_id]
+        elif file_id and file_ids and file_id not in file_ids:
+            file_ids = list(file_ids) + [file_id]
         top_k = max(1, min(int(top_k), 50))
+        offset = max(0, int(offset))
         names: list[str]
         if knowledge_ids:
             names = list(knowledge_ids)
@@ -579,13 +602,93 @@ def register(mcp, client) -> None:
                 if not batch or len(names) >= int(kb_res.get("total") or 0) or page >= 50:
                     break
                 page += 1
-        if not names:
-            return {"query": query, "collections": [], "results": [], "count": 0}
 
+        from .knowledge_read import grep_targets, kb_targets, targets_for_file_ids
+
+        filtered = bool(file_ids or directory_id is not None or filename_contains)
+        targets: list[dict[str, Any]] | None = None
+        if mode in ("keyword", "hybrid") or filtered:
+            if file_ids:
+                targets = await targets_for_file_ids(client, file_ids)
+            else:
+                targets = []
+                for kb_id in names:
+                    targets.extend(await kb_targets(client, kb_id, directory_id))
+            if directory_id is not None and file_ids:
+                allowed = {
+                    t["file_id"] for t in await kb_targets(client, names[0], directory_id)
+                } if len(names) == 1 else None
+                if allowed is not None:
+                    targets = [t for t in targets if t["file_id"] in allowed]
+            if filename_contains:
+                needle = filename_contains.lower()
+                targets = [
+                    t for t in targets if needle in (t.get("filename") or "").lower()
+                ]
+
+        keyword_hits: list[dict[str, Any]] = []
+        if mode in ("keyword", "hybrid") and targets is not None:
+            gr = await grep_targets(
+                client,
+                targets,
+                query,
+                context_lines=1,
+                max_results=top_k + offset + (top_k if mode == "hybrid" else 0),
+                offset=0,
+            )
+            for m in gr["matches"]:
+                keyword_hits.append(
+                    {
+                        "text": m.get("context") or m.get("line"),
+                        "line": m.get("line"),
+                        "filename": m.get("filename"),
+                        "file_id": m.get("file_id"),
+                        "knowledge_id": m.get("knowledge_id") or (names[0] if len(names) == 1 else None),
+                        "score": None,
+                        "line_number": m.get("line_number"),
+                        "char_offset": m.get("char_offset"),
+                        "match_offset": m.get("match_offset"),
+                        "match": m.get("match"),
+                        "page": m.get("page"),
+                        "via": "keyword",
+                        "url": _kb_url(client, m.get("knowledge_id")) if m.get("knowledge_id") else None,
+                        "content_url": client.ui_url(f"/api/v1/files/{m.get('file_id')}/content")
+                        if m.get("file_id") else None,
+                    }
+                )
+        if mode == "keyword":
+            page_hits = keyword_hits[offset:offset + top_k]
+            return {
+                "query": query,
+                "mode": "keyword",
+                "collections": names,
+                "top_k": top_k,
+                "offset": offset,
+                "count": len(page_hits),
+                "has_more": len(keyword_hits) > offset + top_k,
+                "next_offset": offset + top_k if len(keyword_hits) > offset + top_k else None,
+                "results": page_hits,
+            }
+        if not names:
+            return {
+                "query": query,
+                "mode": mode,
+                "collections": [],
+                "top_k": top_k,
+                "offset": offset,
+                "count": 0,
+                "has_more": False,
+                "results": [],
+            }
+
+        # Semantic request; over-fetch when filters are active (filtering is client-side).
+        wanted = top_k + offset
+        k_req = wanted * 3 if filtered else wanted
+        k_req = max(1, min(k_req, 50))
         body: dict[str, Any] = {
             "collection_names": names,
             "query": query,
-            "k": top_k,
+            "k": k_req,
         }
         if hybrid is not None:
             body["hybrid"] = hybrid
@@ -594,15 +697,17 @@ def register(mcp, client) -> None:
         metadatas = res.get("metadatas") or []
         distances = res.get("distances") or []
 
-        results: list[dict[str, Any]] = []
+        allowed_ids = {t["file_id"] for t in targets} if targets is not None else None
+        needle = filename_contains.lower() if filename_contains else None
+        sem_results: list[dict[str, Any]] = []
         for i, docs in enumerate(documents):
             docs = docs or []
             metas = (metadatas[i] if i < len(metadatas) else None) or []
             dists = (distances[i] if i < len(distances) else None) or []
+            kb_id = names[i] if i < len(names) else None
             for j, doc in enumerate(docs):
                 meta = metas[j] if j < len(metas) and isinstance(metas[j], dict) else {}
                 dist = dists[j] if j < len(dists) else None
-                kb_id = meta.get("collection_name") or (names[i] if i < len(names) else None)
                 file_id = meta.get("file_id")
                 filename = (
                     meta.get("source")
@@ -610,10 +715,15 @@ def register(mcp, client) -> None:
                     or meta.get("title")
                     or file_id
                 )
+                if allowed_ids is not None and file_id not in allowed_ids:
+                    continue
+                if needle and needle not in str(filename or "").lower():
+                    continue
                 score = None
                 if isinstance(dist, (int, float)):
                     score = round(1.0 - float(dist), 4)
-                results.append(
+                start_index = meta.get("start_index")
+                sem_results.append(
                     {
                         "text": doc,
                         "filename": filename,
@@ -621,14 +731,40 @@ def register(mcp, client) -> None:
                         "knowledge_id": kb_id,
                         "score": score,
                         "distance": dist,
+                        "chunk_start_index": start_index if isinstance(start_index, int) else None,
+                        "chunk_char_length": len(doc) if isinstance(doc, str) else None,
+                        "chunk_hash": meta.get("_chunk_hash"),
+                        "via": "semantic",
                         "url": _kb_url(client, kb_id) if kb_id else None,
                         "content_url": client.ui_url(f"/api/v1/files/{file_id}/content") if file_id else None,
                     }
                 )
+
+        if mode == "semantic":
+            page_results = sem_results[offset:offset + top_k]
+            return {
+                "query": query,
+                "mode": "semantic",
+                "collections": names,
+                "top_k": top_k,
+                "offset": offset,
+                "count": len(page_results),
+                "has_more": len(sem_results) > offset + top_k,
+                "next_offset": offset + top_k if len(sem_results) > offset + top_k else None,
+                "results": page_results,
+            }
+
+        # hybrid: semantic results first, then keyword hits not already covered.
+        combined = sem_results + keyword_hits
+        page_results = combined[offset:offset + top_k * 2]
         return {
             "query": query,
+            "mode": "hybrid",
             "collections": names,
             "top_k": top_k,
-            "count": len(results),
-            "results": results,
+            "offset": offset,
+            "count": len(page_results),
+            "has_more": len(combined) > offset + top_k * 2,
+            "next_offset": offset + top_k * 2 if len(combined) > offset + top_k * 2 else None,
+            "results": page_results,
         }

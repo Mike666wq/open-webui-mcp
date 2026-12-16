@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .common import trim_text
+from ..filetext import DEFAULT_READ_LIMIT, MAX_READ_LIMIT, extract_document
 
 
 def _file_summary(client, f: dict[str, Any]) -> dict[str, Any]:
@@ -36,18 +36,44 @@ def register(mcp, client) -> None:
         }
 
     @mcp.tool()
-    async def read_file_content(file_id: str, max_chars: int = 100000) -> dict[str, Any]:
-        """Read the extracted text content of a file."""
-        res = await client.get(f"/api/v1/files/{file_id}/data/content")
-        content = res.get("content") if isinstance(res, dict) else str(res or "")
-        content, truncated = trim_text(content or "", max(1, int(max_chars)))
-        meta = await client.get(f"/api/v1/files/{file_id}")
+    async def read_file_content(
+        file_id: str,
+        offset: int = 0,
+        limit: int | None = None,
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Read a file's text content with offset/limit (cursor) pagination — list files /
+        read file / read knowledge file content.
+
+        Returns a slice plus total_length, has_more and next_offset; call again with
+        offset=next_offset to continue (never pulls a whole large file at once).
+        Supports plain text / markdown and server-side text extraction for pptx
+        (slide-marked `--- slide N ---`), docx and pdf (`--- page N ---`); `pages` lists
+        each slide/page char range. Unsupported binaries (zip/xlsx/images) raise
+        "binary file not readable". `max_chars` is a legacy alias for limit.
+        """
+        offset = max(0, int(offset))
+        if limit is None:
+            limit = int(max_chars) if max_chars is not None else DEFAULT_READ_LIMIT
+        limit = max(1, min(int(limit), MAX_READ_LIMIT))
+        doc = await extract_document(client, file_id)
+        total = doc.total_length
+        content = doc.text[offset:offset + limit]
+        end = offset + len(content)
+        has_more = end < total
         return {
             "file_id": file_id,
-            "filename": (meta or {}).get("filename"),
+            "filename": doc.filename,
+            "kind": doc.kind,
             "content": content,
+            "offset": offset,
             "length": len(content),
-            "truncated": truncated,
+            "total_length": total,
+            "has_more": has_more,
+            "next_offset": end if has_more else None,
+            "truncated": has_more,
+            "pages": doc.page_spans_json(),
+            "page": doc.page_at(offset) if offset < total else None,
             "content_url": client.ui_url(f"/api/v1/files/{file_id}/content"),
         }
 

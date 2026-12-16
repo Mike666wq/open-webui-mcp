@@ -93,3 +93,12 @@ def make_env(handler):
 @pytest.fixture
 def env_factory():
     return make_env
+
+
+@pytest.fixture(autouse=True)
+def _clear_file_text_cache():
+    from openwebui_mcp.filetext import clear_cache
+
+    clear_cache()
+    yield
+    clear_cache()
