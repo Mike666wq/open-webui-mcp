@@ -6,19 +6,22 @@
 通过 **MCP（Streamable HTTP）** 暴露给外部 AI agent（Alma / Claude Code / Codex 等），相当于给精简镜像
 挂上一个「外挂的数据库 + 操作台」。每个实体返回里都带 open-webui UI 的可访问 URL，agent 给出链接即可直接点开查看。
 
-- **49 个工具**，按 6 组注册：知识库、文件与回收站、笔记、录音/转写、模型与服务、综合搜索/一键入库/总览；**纯远程零本地依赖**（没有 `path` 参数，上传 / 音频全部内联 base64）
+- **57 个工具**，按 7 组注册：知识库、**在线编辑**、文件与回收站、笔记、录音/转写、模型与服务、综合搜索/一键入库/总览；**纯远程零本地依赖**（没有 `path` 参数，上传 / 音频全部内联 base64）
+- **在线原地编辑**：`edit_knowledge_file`（精确替换）/ `insert_knowledge_content`（标题或锚点前后插入）/ `replace_knowledge_file`（全文）/ `batch_edit_knowledge_files` / `diff_knowledge_file`（预览差异）/ `restore_knowledge_file`（历史恢复）+ 版本查询（`list_knowledge_file_versions` / `get_knowledge_file_version`）；保留文件 id / 名称 / 目录 / 关联，读取带 `version`，`expected_version` 防并发覆盖、`request_id` 防超时重试重复插入，历史持久化在服务端 state 目录
 - **当笔记用也顺手**：`search_everywhere` 一次搜笔记 + 知识库 + 录音，`capture` / `capture_url` / `capture_audio` 一句话入库（文本 / 网页 / 语音转写），`list_recent` 看最近记了什么，`get_overview` 看全局总览
 - **在线查看 / 检索**：分段读（offset/limit）、批量读（游标 + 字符预算）、chunk 分页、服务端关键词 / 正则 grep；pptx（按幻灯片）/ docx / pdf（按页）在服务端抽取文本，不把整份二进制丢回调用方
 - **无状态 Streamable HTTP**（FastMCP，`/mcp`），`Authorization: Bearer` 鉴权，拒绝浏览器 `Origin`
 - 纯 Python 3.11+，依赖 `mcp`、`httpx`、`uvicorn`、`pypdf`
-- 单测 55 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token）
+- 单测 65 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token，含在线编辑全链路）
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
 | [docs/CONNECT-AGENTS.md](docs/CONNECT-AGENTS.md) | **接你的 agent 一页纸**：Claude Code / Codex / Cursor / Cline / 通用 JSON-RPC / magpie hub |
-| [docs/TOOLS.md](docs/TOOLS.md) | 49 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
+| [docs/TOOLS.md](docs/TOOLS.md) | 57 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
+| [docs/ONLINE-EDITING.md](docs/ONLINE-EDITING.md) | 在线原地编辑说明：工具、版本 / 并发 / 幂等、历史存储、后端同步补丁与限制 |
+| [docs/VERIFICATION-20261216-EDITING.md](docs/VERIFICATION-20261216-EDITING.md) | 在线编辑上线实测记录（直连 / hub、原文同步、清理） |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 工具 → open-webui HTTP API 的映射、请求链路、错误处理 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署（systemd）、目录与权限、升级、回滚、token 轮换 |
 | [docs/VERIFICATION-20261216.md](docs/VERIFICATION-20261216.md) | 上线验证记录（hub 联调、CRUD、转写、清理） |
@@ -58,11 +61,13 @@ openwebui_mcp/
   client.py         带 Bearer 的 httpx 异步客户端（保留 detail、超时映射 408、连接失败 502）
   server.py         FastMCP 构建 + BearerGuard 中间件
   __main__.py       uvicorn 入口（0.0.0.0:18766，proxy_headers=False，access_log=False）
-  filetext.py       服务端文本抽取（pptx/docx/pdf/纯文本）+ 短时缓存 + chunk/行匹配工具
+  filetext.py       服务端文本抽取（pptx/docx/pdf/纯文本）+ 短时缓存（可失效）+ 版本哈希 + chunk/行匹配工具
+  state.py          编辑历史持久化（SQLite：版本快照 / 事件 / 幂等操作记录）
   tools/
     common.py       redact_secrets / trim_text / decode_base64_payload
     knowledge.py    知识库 + 目录 + 检索（17 个工具）
     knowledge_read.py  分段/批量读、chunk、grep（3 个工具）
+    editing.py      在线原地编辑 / 差异预览 / 版本与恢复（8 个工具）
     files.py        文件与回收站（8 个，含 rename_file / upload_file）
     notes.py        笔记（6 个）
     media.py        转写与录音任务（4 个）
@@ -72,7 +77,7 @@ deploy/open-webui-mcp.service   systemd unit（最小权限加固）
 tests/                          pytest（mock 全部 HTTP）
 ```
 
-## 工具一览（49 个）
+## 工具一览（57 个）
 
 > 完整参数表、返回值与示例见 [docs/TOOLS.md](docs/TOOLS.md)。
 
@@ -100,6 +105,21 @@ tests/                          pytest（mock 全部 HTTP）
 | `read_knowledge_file_chunks` | 把文件正文按固定大小切成 chunk 分页读（`offset_chunk` / `limit_chunk` / `chunk_size` / `overlap`），每块带 `char_start` / `char_end` / `page` |
 | `grep_knowledge` | 服务端关键词 / 正则 grep 知识库（或 `file_ids`）：返回 `file_id` / `filename` / `line_number` / `char_offset` / `match` / `line` / `context`，可 `offset` 翻页 |
 | `read_knowledge_files` | 批量读（`file_ids` 或 `knowledge_id`+`directory_id`）：游标 `cursor`（`"N"` 或 `"N:offset"`）+ `max_files` + `max_total_chars` 预算保护 |
+
+### 在线编辑（8）
+
+| 工具 | 作用 |
+| --- | --- |
+| `edit_knowledge_file` | 精确替换一处文本（在线原地，保留 id/名称/目录/关联；拒绝歧义与版本冲突） |
+| `insert_knowledge_content` | 在 Markdown 标题或锚点文本前 / 后插入内容（`heading` / `line` / `text`） |
+| `replace_knowledge_file` | 全文替换文本 / Markdown 内容（保留文件身份） |
+| `batch_edit_knowledge_files` | 批量在线编辑，逐项返回成功/失败与索引状态 |
+| `diff_knowledge_file` | 预览统一差异（不写入）：提议内容 / 精确替换预览 / 历史版本对比，可翻页 |
+| `restore_knowledge_file` | 原地恢复到历史版本 |
+| `list_knowledge_file_versions` | 查询文件版本历史（可发现、分页；当前版本置顶） |
+| `get_knowledge_file_version` | 分页读取某历史版本内容 |
+
+> 详细参数、版本 / 并发 / 幂等语义和后端原文同步见 [docs/ONLINE-EDITING.md](docs/ONLINE-EDITING.md)。
 
 ### 文件与回收站（8）
 
@@ -172,6 +192,7 @@ tests/                          pytest（mock 全部 HTTP）
 | `OPENWEBUI_TIMEOUT` | 否 | `60` | 普通请求超时（秒） |
 | `OPENWEBUI_TRANSCRIBE_TIMEOUT` | 否 | `240` | 转写超时（秒）；ASR 冷启动约 50–60s |
 | `MCP_ALLOWED_HOSTS` | 否 | — | 逗号分隔的额外 Host 白名单（DNS rebinding 防护）；默认已含 `127.0.0.1:<port>`、`localhost:<port>`、`172.24.0.1:<port>`、`192.168.31.60:<port>` |
+| `OPENWEBUI_MCP_STATE_DIR` | 否 | `~/.local/state/open-webui-mcp`（systemd 上为 `/var/lib/open-webui-mcp`） | 编辑历史 / 幂等记录 SQLite 目录，服务用户需可写 |
 
 `.env` 示例（`.env.example` 已随仓库提供）：
 
@@ -213,7 +234,7 @@ OPENWEBUI_TRANSCRIBE_TIMEOUT=240
 ```bash
 uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[test]"     # 或 pip install -r requirements.txt
-.venv/bin/python -m pytest -q                              # 55 passed
+.venv/bin/python -m pytest -q                              # 65 passed
 
 cp .env.example .env                                       # 填 OPENWEBUI_TOKEN / MCP_TOKEN
 chmod 600 .env
@@ -387,7 +408,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 ```
 
 测试全部 mock HTTP（`tests/conftest.py` 用 `httpx.MockTransport` 路由假响应），覆盖配置校验、客户端错误映射、
-各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（49 个，含「无 `path` 参数、每个参数有 description」断言）冒烟。
+各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（57 个，含「无 `path` 参数、每个参数有 description」断言）冒烟；在线编辑的并发 / 超时重试 / 历史恢复也有单测。
 
 - 新增工具：在 `openwebui_mcp/tools/<group>.py` 的 `register()` 里加 `@mcp.tool()` 异步函数，
   参数用类型注解 + 默认值（FastMCP 自动生成 schema），在 docstring 里写清用途与限制；
@@ -407,7 +428,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 `open-webui-mcp` is an MCP (Streamable HTTP) server that exposes a minimal Open WebUI instance's
 retained capabilities — knowledge bases & directories, files & recycle bin, notes, audio
 transcription/recordings, model/service management, plus cross-source search (`search_everywhere`),
-one-call capture, recent activity and an overview — to AI agents. It ships 49 tools, authenticates
+one-call capture, recent activity and an overview — to AI agents. It ships 57 tools, authenticates
 callers with a Bearer token, talks to Open WebUI with an admin API key, and runs as an unprivileged
 systemd service. See [docs/TOOLS.md](docs/TOOLS.md) for the full tool reference and
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment.

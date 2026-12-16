@@ -1,9 +1,9 @@
 # 接你的 agent：一页纸
 
-open-webui-mcp 是一个 **Streamable HTTP MCP** 端点，**43 个工具**，无状态、无 OAuth、无会话。
+open-webui-mcp 是一个 **Streamable HTTP MCP** 端点，**57 个工具**，无状态、无 OAuth、无会话。
 任何支持 Streamable HTTP（自定义 header + 环境变量）的 MCP 客户端都能接；接上即可直接操作
-open-webui 的知识库 / 目录 / 文件 / 检索 / 笔记 / 转写 / 模型与服务，**不需要在 agent 本机落盘任何文件**
-（所有上传 / 音频都是 JSON-RPC 里内联的 base64，schema 里没有 `path` 参数）。
+open-webui 的知识库 / 目录 / 文件 / 检索 / **在线编辑** / 笔记 / 转写 / 模型与服务，**不需要在 agent 本机落盘任何文件**
+（所有上传 / 音频都是 JSON-RPC 里内联的 base64，schema 里没有 `path` 参数；编辑直接在服务端原地改现有文件）。
 
 ## 你只需要两样东西
 
@@ -114,8 +114,8 @@ tool_timeout_sec = 300                          # 默认 60 不够 transcribe �
 ## 5) 经 magpie hub（多上游统一入口）
 
 - URL：`http://192.168.31.60:3425/mcp/magpie/hub`，`Authorization: Bearer <magpie gateway key>`
-- 工具名带前缀：`openwebui__list_knowledge_bases`、`openwebui__read_file_content` …（2026-12-16 实测 hub 共 62 个工具，
-  其中 `openwebui__*` 43 个）
+- 工具名带前缀：`openwebui__list_knowledge_bases`、`openwebui__read_file_content` …（2026-12-16 实测 hub 已暴露
+  `openwebui__*` 57 个工具，含 8 个在线编辑工具）
 - 已经在 hub 里的 agent 不用再配任何东西。其他 agent 也可以把 hub 当成一个普通 Streamable HTTP MCP 接入（同上客户端写法）。
 
 ## 6) 通用 JSON-RPC（任何语言，curl 最小例子）
@@ -132,7 +132,7 @@ curl -sS "$URL" -H "$AUTH" -H "$JSON" -H "$ACC" -d '{
   "params":{"protocolVersion":"2025-06-18","capabilities":{},
             "clientInfo":{"name":"curl","version":"0"}}}'
 
-# 2) tools/list（43 个工具，每个都带 description 和参数 description）
+# 2) tools/list（57 个工具，每个都带 description 和参数 description）
 curl -sS "$URL" -H "$AUTH" -H "$JSON" -H "$ACC" -d '{
   "jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 
@@ -148,6 +148,12 @@ printf '# 测试\n正文' | base64 | python3 -c 'import sys,json;print(json.dump
 ```
 
 - 没有 `initialize` 也能直接 `tools/list` / `tools/call`（无状态），但规范起见客户端都会先 `initialize`。
+- **在线编辑示例**（只改现有文件，不删旧重传）：先 `read_file_content(file_id=...)` 拿 `version`，再
+  `diff_knowledge_file(file_id=..., replace_old="旧词", replace_new="新词")` 预览，然后
+  `edit_knowledge_file(file_id=..., old_string="旧词", new_string="新词", expected_version="<version>", request_id="edit-1")`。
+  插入用 `insert_knowledge_content(... anchor, position, expected_version, request_id)`；恢复用
+  `list_knowledge_file_versions` → `restore_knowledge_file`。`expected_version` 不一致会拒绝并发覆盖；
+  同 `request_id` 重试幂等、不会重复插入。
 - 调用返回：`result.isError=false`，工具输出对象在 `result.structuredContent`（同时也序列化在 `result.content[0].text`）。
 - 错误：`result.isError=true`，`content[0].text` 是原因（如 `open-webui 404 on GET /api/v1/...: detail`）。
 
@@ -161,12 +167,14 @@ printf '# 测试\n正文' | base64 | python3 -c 'import sys,json;print(json.dump
 1. `list_knowledge_bases` → 应看到 7 个库（运维相关 / C语言 / 计算机网络 / 单片机 / 工程经济学 / 操作系统 / 软考网工）。
 2. `list_knowledge_files(knowledge_id="<单片机 id>")` → 76 个文件；挑一个 `.pptx` 的 `file_id`。
 3. `read_file_content(file_id=..., offset=0, limit=400)` → `kind="pptx"`，返回 `--- slide 1 ---` 开头文本 + `has_more/next_offset`。
-4. `grep_knowledge(pattern="中断", knowledge_id="<单片机 id>", max_results=3)` → 命中带 `filename/line_number/char_offset`。
+4. `grep_knowledge(pattern="中断", knowledge_id="<单片机 id>", max_results=3)` → 命中带 `filename/line_number/char_offset/version`。
+5. （写测试请新建 `alma_mcp_test_` 临时库）`read_file_content` → `diff_knowledge_file` → `edit_knowledge_file` →
+   再读 / `grep_knowledge` 核验；真实库只读。
 
 完整端到端脚本（只用 URL + token，零本地文件）：`scripts/remote_smoke.py`
 
 ```bash
 MCP_URL=http://192.168.31.60:18766/mcp MCP_TOKEN=... python3 scripts/remote_smoke.py \
   --wav /path/to/zh.wav --expect-kbs 7
-# 36/36 checks passed
+# 58/58 checks passed
 ```

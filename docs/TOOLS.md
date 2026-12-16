@@ -1,4 +1,4 @@
-# 工具参考（49 个）
+# 工具参考（57 个）
 
 所有工具通过 MCP `tools/call` 调用，返回单个 JSON 对象（FastMCP 会包成 `content[0].text`，同时在
 `structuredContent` 给出同一对象）。经 hub 调用时工具名带前缀 `openwebui__`（如 `openwebui__search_knowledge`）；
@@ -774,6 +774,164 @@ embedding / ASR 按需服务的状态（运行地址、加载状态、空闲倒�
 
 ---
 
+## 在线编辑（8）
+
+这组工具让普通 agent 只靠 URL + Bearer 就在知识库内**原地编辑**文本 / Markdown 文件：
+分页读定位 → 预览差异 → 局部改 / 插入 / 替换 → 核验 → 恢复。全程不用本机命令 / 文件、
+不下载全文再重传，**保留同一个 `file_id`、文件名、目录和知识库关联**，禁止删旧再上传。
+更新走 open-webui `POST /api/v1/files/{id}/data/content/update`，随后重新向量索引；
+配套的最小后端补丁同时同步磁盘上的原文件字节与 `meta.size/file_hash`，使原文下载、
+页面展示、关键词和向量索引一致。服务端还会失效抽取缓存。
+
+通用规则：
+
+- **只支持纯文本 / Markdown**（`.md` / `.markdown` / `.txt` / 常见文本扩展名与 `text/*`）；
+  `.pptx` / `.docx` / `.pdf` / `.zip` / 图片音视频等二进制直接拒绝（`file is not editable` / `binary`）。
+- **读取返回版本**：`read_file_content`、`read_knowledge_file_chunks`、`read_knowledge_files`、
+  `grep_knowledge`、`search_knowledge(mode=keyword)` 的文本读取结果带 `version`（形如
+  `sha256:0123456789abcdef`，内容 SHA-256 前 16 位）；`read_file_content` / chunks / 批量项还带
+  `editable`。
+- **防并发覆盖**：所有写工具都必填 `expected_version`（最近一次读取返回的 `version`）。
+  当前内容版本不一致时返回 `version conflict`，不会覆盖别人的修改；服务端按文件串行锁。
+- **超时重试安全**：写工具接受可选 `request_id`（幂等键）。同 `request_id` 重试若上次已成功
+  直接返回上次结果（`idempotent_replay=true, applied=false`），不会重复插入 / 替换；即使不带
+  `request_id`，若当前内容正好等于「上次读到的旧版本 + 本次编辑」的确定性结果，也识别为重放。
+- **歧义拒绝**：`old_string` / 锚点多处匹配默认报错，错误消息带 `char_offset` / `line_number`
+  列表；可传 1-based `occurrence` 明确指定，或换更长唯一文本。
+- **逐项结果与索引状态**：写结果含 `old_version` / `new_version` / `version`、`applied`、
+  `idempotent_replay`、`size`、`indexed`、`index_state`、`index_status{ok,state,error,collection_name,index_state}`
+  （以及 `warnings`）；内容已保存但某些知识库重新索引失败时仍返回 `applied=true, indexed=false` 并说明失败。
+- **历史持久化**：每次编辑前保存旧版本快照、完成后保存新版本与事件，存于服务端 state 目录
+  （systemd 上 `/var/lib/open-webui-mcp/file_edits.sqlite3`，权限 0700），服务重启不丢。
+- **限制**：单次编辑新内容最多 2,000,000 字符 / 8,000,000 字节；`request_id` 最长 200 字符；
+  `batch_edit_knowledge_files` 最多 50 项。
+
+### `edit_knowledge_file`
+精确替换一处文本（在线原地修改）。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | 是 | 知识库文件 id |
+| `old_string` | string | 是 | 要替换的精确文本（非空）；默认必须唯一，否则报歧义并给出偏移/行号 |
+| `new_string` | string | 是 | 替换文本；`""` 删除匹配文本；不能与 `old_string` 相同 |
+| `expected_version` | string | 是 | 读取返回的 `version`；不一致则 `version conflict` |
+| `occurrence` | int? | 否 | 多处匹配时显式指定第几处（1-based） |
+| `request_id` | string? | 否 | 幂等键（重试传同一个值） |
+
+返回：`{ok, file_id, filename, operation:"edit", applied, idempotent_replay, old_version, new_version,
+version, size, request_id, replaced_occurrences, total_matches, occurrence, match_char_offset,
+match_line, indexed, index_state, index_status, content_url, warnings[]}`（`applied=false` 时含
+`no_change` 或重放标记）。
+
+```json
+{"file_id":"<id>","old_string":"旧词","new_string":"新词","expected_version":"sha256:...","request_id":"edit-1"}
+```
+
+### `insert_knowledge_content`
+在 Markdown 标题或锚点前 / 后插入一段文本 / Markdown。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | — | 必填 |
+| `content` | string | — | 必填，非空；插入的文本 / Markdown（行锚点插入自动补末尾换行） |
+| `anchor` | string | — | 必填；标题（可带或不带 `#`）或精确文本 / 整行 |
+| `expected_version` | string | — | 必填 |
+| `anchor_type` | string | `"auto"` | `auto`（以 `#` 开头按 heading，否则 text）/ `heading` / `line` / `text` |
+| `position` | string | `"after"` | `before` / `after` 锚点 |
+| `occurrence` | int? | `null` | 多处匹配时指定第几处，否则歧义报错 |
+| `request_id` | string? | `null` | 幂等键 |
+
+- `heading`：匹配 Markdown 标题行（如 `## 第二节` 或只写 `第二节`）；`after` 插到标题行之后，
+  `before` 插到标题行之前；`line` 匹配整行；`text` 在精确子串位置插入。
+- 返回字段同 `edit_knowledge_file`，另有 `anchor_type` / `position` / `occurrence` / `total_matches` /
+  `anchor_line` / `insert_char_offset` / `inserted_chars`。
+
+### `replace_knowledge_file`
+全文替换文本 / Markdown 文件内容（保留文件身份与关联）。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | 是 | 文件 id |
+| `content` | string | 是 | 新的完整 UTF-8 文本 / Markdown |
+| `expected_version` | string | 是 | 当前 `version` |
+| `request_id` | string? | 否 | 幂等键 |
+
+适合大改；返回字段同 `edit_knowledge_file`（`operation:"replace"`）。
+
+### `restore_knowledge_file`
+把文件原地恢复到历史版本（同一 `file_id`、名称、目录、关联）。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | 是 | 文件 id |
+| `version` | string | 是 | 目标历史版本，来自 `list_knowledge_file_versions` |
+| `expected_version` | string | 是 | 当前 `version`（并发保护） |
+| `request_id` | string? | 否 | 幂等键 |
+
+目标已是当前版本时返回 `applied=false, no_change=true`。返回含 `restored_from_version`。
+
+### `batch_edit_knowledge_files`
+一次提交多个文件 / 多项在线编辑；**逐项独立处理与报告**，某项失败不影响其余项。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `edits` | object[] | 是 | 1–50 项；每项 `{operation, file_id, expected_version, ...}`，`operation` 为 `edit` / `insert` / `replace` / `restore`，其余字段同对应单工具（`old_string`/`new_string`/`occurrence`、`content`/`anchor`/`anchor_type`/`position`、`content`、`version`），可带 `request_id` |
+| `request_id` | string? | 否 | 整批幂等键；每项键为 `<request_id>:<index>` 或该项自己的 `request_id` |
+
+返回：`{ok, total, succeeded, failed, request_id, items:[{index, ...单工具结果}` 或 `{index, ok:false,
+file_id, operation, applied:false, indexed:false, error, index_status:{ok:false,state:"not_applied",error}}]}`。
+
+### `diff_knowledge_file`
+预览差异（不写入）。可比较当前 / 历史版本与提议的新文本、一次精确替换或另一历史版本。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | — | 必填 |
+| `new_content` | string? | `null` | 提议的新全文 |
+| `replace_old` / `replace_new` | string? | `null` | 预览一次精确替换（`replace_new` 可为 `""`） |
+| `old_version` | string? | `null` | 基准版本；省略 = 当前线上内容 |
+| `expected_version` | string? | `null` | `old_version` 别名（可选） |
+| `new_version` | string? | `null` | 与已保存历史版本比较（替代新文本） |
+| `occurrence` | int? | `null` | 配合 `replace_old` 的多处选择 |
+| `context_lines` | int | `3` | 统一 diff 上下文行数（0–20） |
+| `offset` / `limit` | int | `0` / `20000` | diff 字符分页（limit ≤200000） |
+
+返回：`{file_id, filename, content_type, current_version, old_version, new_version, compared,
+changed, added_lines, removed_lines, diff, offset, length, total_length, has_more, next_offset}`。
+
+### `list_knowledge_file_versions`
+列出文件的已保存内容版本（当前版本在最前，含尚未编辑过的当前内容）。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | — | 必填 |
+| `limit` | int | `20` | 1–200 |
+| `offset` | int | `0` | 分页偏移 |
+
+返回：`{file_id, filename, content_type, current_version, version, total, offset, count, has_more,
+next_offset, versions:[{version, sha256, size, filename, op, created_at, updated_at, current, stored}]}`。
+
+### `get_knowledge_file_version`
+分页读取某个历史版本的内容（用于恢复前预览）。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `file_id` | string | — | 必填 |
+| `version` | string | — | 必填，来自 `list_knowledge_file_versions` |
+| `offset` | int | `0` | 字符偏移 |
+| `limit` | int | `20000` | 1–200000 |
+
+返回：`{file_id, filename, kind, content_type, version, current, stored, op, created_at, updated_at,
+content, offset, length, total_length, has_more, next_offset, content_url}`。
+
+**推荐工作流**（工具 description 也这样引导）：`read_file_content` / `grep_knowledge` 定位并拿
+`version` →（可选）`diff_knowledge_file` 预览 → `edit_knowledge_file` / `insert_knowledge_content` /
+`replace_knowledge_file` 带 `expected_version` + `request_id` 原地改 → 再读 / `grep_knowledge` /
+`search_knowledge` 核验 → 需要时 `list_knowledge_file_versions` / `restore_knowledge_file`。
+**不要**下载到本机写脚本改完再删旧上传（会产生同名副本 / 新 `file_id`）。
+
+---
+
 ## 返回大小上限与分页默认值（一次调用不会把整份大文件或二进制丢回调用方）
 
 | 工具 | 参数 | 默认 | 上限 | 续页方式 |
@@ -805,6 +963,12 @@ embedding / ASR 按需服务的状态（运行地址、加载状态、空闲倒�
 - `capture_audio`：`target="note"`、`filename=null`（`audio.wav`）、`language=null`、`timeout_seconds=null`（240）、`wait_seconds=30`。
 - `list_recent`：`limit=20`、`kinds="note|knowledge_file|recording"`。
 - `get_overview`：无参数。
+
+| `edit_knowledge_file` / `insert_knowledge_content` / `replace_knowledge_file` / `restore_knowledge_file` | `occurrence` / `anchor_type` / `position` / `request_id` | `null` / `auto` / `after` / `null` | 新内容 ≤2,000,000 字符 / 8,000,000 字节 | 重新读取 `version` 后带新 `expected_version` 重试 |
+| `batch_edit_knowledge_files` | `edits` / `request_id` | — / `null` | 50 项/批 | 重试同一 `request_id` 幂等 |
+| `diff_knowledge_file` | `context_lines` / `limit` | 3 / 20000 | 20 / 200000 字符 | `next_offset` + `has_more` |
+| `list_knowledge_file_versions` | `limit` / `offset` | 20 / 0 | 200 | `next_offset` + `has_more` |
+| `get_knowledge_file_version` | `limit` | 20000 | 200000 字符 | `next_offset` + `has_more` |
 
 - pptx / docx / pdf 的正文在 **服务端** 抽取（`--- slide N ---` / `--- page N ---` 分段，带 `pages[]` 字符范围），
   调用方拿到的是文本片段，不是二进制；不支持的二进制（zip/xlsx/图片/音视频）返回

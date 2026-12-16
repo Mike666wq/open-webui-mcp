@@ -262,6 +262,14 @@ def test_server_auth_and_tools_list():
             "capture_audio",
             "list_recent",
             "get_overview",
+            "edit_knowledge_file",
+            "insert_knowledge_content",
+            "replace_knowledge_file",
+            "batch_edit_knowledge_files",
+            "diff_knowledge_file",
+            "restore_knowledge_file",
+            "list_knowledge_file_versions",
+            "get_knowledge_file_version",
         }
         assert names == expected
         # every tool carries a description, and no public schema asks for a local filesystem path

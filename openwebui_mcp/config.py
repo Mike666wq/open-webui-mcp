@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 DEFAULT_BASE_URL = "http://192.168.31.60:3000"
 
@@ -16,6 +17,7 @@ class Settings:
     request_timeout: float = 60.0
     transcribe_timeout: float = 240.0
     extra_allowed_hosts: tuple[str, ...] = ()
+    state_dir: str = ""
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> "Settings":
@@ -45,6 +47,11 @@ class Settings:
         extra = tuple(
             h.strip() for h in env.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()
         )
+        state_dir = env.get("OPENWEBUI_MCP_STATE_DIR", "").strip()
+        if not state_dir:
+            xdg = env.get("XDG_STATE_HOME", "").strip()
+            base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+            state_dir = str(base / "open-webui-mcp")
         return cls(
             openwebui_base_url=base_url,
             openwebui_token=token,
@@ -54,6 +61,7 @@ class Settings:
             request_timeout=request_timeout,
             transcribe_timeout=transcribe_timeout,
             extra_allowed_hosts=extra,
+            state_dir=state_dir,
         )
 
     def allowed_hosts(self) -> list[str]:

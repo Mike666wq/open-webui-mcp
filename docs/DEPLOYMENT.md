@@ -23,6 +23,7 @@ systemd 服务，监听 `0.0.0.0:18766`，MCP 端点 `/mcp`。实际主机名 / 
   private/                            root:root 700   私有配置目录
     env                               root:root 600   EnvironmentFile（含两个 token）
 /etc/systemd/system/open-webui-mcp.service
+/var/lib/open-webui-mcp/           openwebui-mcp    0700   编辑历史 SQLite（StateDirectory=open-webui-mcp 自动创建）
 ```
 
 - 服务以专用用户 `openwebui-mcp`（nologin、无 home 登录）运行，只需要读 `/opt/open-webui-mcp`。
@@ -117,6 +118,9 @@ EnvironmentFile=/opt/open-webui-mcp/private/env
 ExecStart=/opt/open-webui-mcp/venv/bin/python -B -m openwebui_mcp
 Restart=on-failure
 RestartSec=5
+Environment=OPENWEBUI_MCP_STATE_DIR=/var/lib/open-webui-mcp
+StateDirectory=open-webui-mcp
+StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
@@ -133,8 +137,44 @@ WantedBy=multi-user.target
 - `-B`：不写 `.pyc`（`/opt/open-webui-mcp` 只读）。
 - `PrivateTmp=true`：服务有自己的 `/tmp`，**看不到宿主 `/tmp`**——本服务也不接受任何文件系统路径参数：
   `transcribe` / `upload_file_to_knowledge` / `upload_file` 只收内联 `content_base64`，完全不依赖服务进程能看到什么路径。
-- `ProtectSystem=strict`：整个文件系统只读（`private/env` 也只是读）。
+- `ProtectSystem=strict`：整个文件系统只读（`private/env` 也只是读）；唯一可写目录是 systemd 提供的
+  `StateDirectory=open-webui-mcp` → `/var/lib/open-webui-mcp`（0700，属主 `openwebui-mcp`），保存编辑历史 /
+  幂等记录 `file_edits.sqlite3`（`OPENWEBUI_MCP_STATE_DIR` 可覆盖路径；本地默认 `~/.local/state/open-webui-mcp`）。
 - 日志走 journald：`journalctl -u open-webui-mcp -n 100 --no-pager`（`log_level=warning`，正常时几乎无输出）。
+
+## 后端最小补丁：在线编辑时同步原文件（必需）
+
+open-webui 原生 `POST /api/v1/files/{id}/data/content/update` 只更新 SQL 里的抽取文本和向量，
+不会改存储中的原文件，导致「原文下载」与展示 / 检索不一致。本仓库
+`deploy/backend-patches/files_content_sync.patch` 是最小修复：仅对文本 / Markdown 文件，在索引文本
+更新后原子覆盖原文件字节并更新 `meta.size` / `meta.file_hash`；非文本文件行为不变。部署环境
+以只读 bind mount 覆盖该路由文件（不改数据卷）：
+
+```bash
+# 1) 备份 compose override
+mkdir -p /root/openwebui-mcp-deploy-backup-$(date +%Y%m%d%H%M%S)
+cp /opt/open-webui/docker-compose.override.yml /root/openwebui-mcp-deploy-backup-*/docker-compose.override.yml
+
+# 2) 取当前生产镜像里的 files.py 为底，应用补丁（源文件见 deploy/backend-patches/）
+docker cp open-webui:/app/backend/open_webui/routers/files.py /tmp/files.py
+# 将应用补丁后的文件放到 /opt/open-webui/patches/open-webui-mcp/files.py（root:root 644）
+
+# 3) override 增加只读挂载
+cat > /opt/open-webui/docker-compose.override.yml <<'EOF'
+services:
+  open-webui:
+    volumes:
+      - ./patches/open-webui-mcp/files.py:/app/backend/open_webui/routers/files.py:ro
+EOF
+cd /opt/open-webui && docker compose config >/dev/null   # 校验挂载
+
+# 4) 重建容器（保留 open-webui 数据卷）；等待 healthy
+docker compose up -d --pull never
+```
+
+- 该补丁绑定于当前生产镜像（`minimal-latest`，revision `624ef020…`）；镜像升级后若上游已修复原文同步，
+  移除 override 里的挂载并 `docker compose up -d --pull never` 即可。不要长期用旧 `files.py` 覆盖新镜像。
+- 回滚：恢复备份的 `docker-compose.override.yml` → `cd /opt/open-webui && docker compose up -d --pull never`。
 
 ## 升级
 

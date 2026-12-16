@@ -76,3 +76,14 @@ async def test_client_timeout_maps_to_408():
         await c.get("/api/v1/x", timeout=1)
     assert exc.value.status == 408
     await c.aclose()
+
+
+def test_settings_state_dir_from_env():
+    base = {
+        "OPENWEBUI_BASE_URL": "http://x",
+        "OPENWEBUI_TOKEN": "sk",
+        "MCP_TOKEN": "x" * 20,
+    }
+    assert Settings.from_env({**base, "OPENWEBUI_MCP_STATE_DIR": "/tmp/owui-state"}).state_dir == "/tmp/owui-state"
+    fallback = Settings.from_env({**base, "XDG_STATE_HOME": "/tmp/xdg"}).state_dir
+    assert fallback == "/tmp/xdg/open-webui-mcp"

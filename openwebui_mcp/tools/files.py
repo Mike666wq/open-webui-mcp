@@ -61,6 +61,10 @@ def register(mcp, client) -> None:
         (slide-marked `--- slide N ---`), docx and pdf (`--- page N ---`); `pages` lists
         each slide/page char range. Unsupported binaries (zip/xlsx/images) raise
         "binary file not readable". `max_chars` is a legacy alias for limit.
+        Returns `version` (pass it as expected_version to edit_knowledge_file /
+        insert_knowledge_content / replace_knowledge_file / restore_knowledge_file) and
+        `editable` (true for plain text / markdown; edit online directly instead of
+        downloading and re-uploading).
         """
         offset = max(0, int(offset))
         if limit is None:
@@ -75,6 +79,8 @@ def register(mcp, client) -> None:
             "file_id": file_id,
             "filename": doc.filename,
             "kind": doc.kind,
+            "version": doc.version,
+            "editable": doc.kind in ("markdown", "text"),
             "content": content,
             "offset": offset,
             "length": len(content),

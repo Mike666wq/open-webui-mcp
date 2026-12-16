@@ -137,7 +137,7 @@ def main() -> int:
 
     tools = mcp.list_tools()
     names = sorted(t["name"] for t in tools)
-    check("tools/list", len(tools) >= 40, f"{len(tools)} tools")
+    check("tools/list", len(tools) >= 57, f"{len(tools)} tools")
     bad_path = {
         t["name"]: sorted(FORBIDDEN_PATH_PARAMS & set((t.get("inputSchema") or {}).get("properties", {})))
         for t in tools
@@ -161,6 +161,14 @@ def main() -> int:
         "read_knowledge_file_chunks",
         "read_knowledge_files",
         "search_knowledge",
+        "edit_knowledge_file",
+        "insert_knowledge_content",
+        "replace_knowledge_file",
+        "batch_edit_knowledge_files",
+        "diff_knowledge_file",
+        "restore_knowledge_file",
+        "list_knowledge_file_versions",
+        "get_knowledge_file_version",
     ):
         if required not in names:
             check(f"tool present: {required}", False)
@@ -363,6 +371,210 @@ def main() -> int:
             f"kind={rd['kind']} len={len(rd['content'])} total_length={rd['total_length']}",
         )
 
+        # ---- online in-place editing (same file id / name / directory, no re-upload) --------
+        edit_md = (
+            f"# 编辑测试\n\n开头 {marker}。\n\n"
+            "## 第一节 旧节\n旧词 OLDTOKEN 在这里。\n\n"
+            "## 第二节 末节\n结尾内容。\n"
+        )
+        ed_up = mcp.call(
+            "upload_file_to_knowledge",
+            knowledge_id=kb_id,
+            filename="edit-smoke.md",
+            content_base64=b64(edit_md.encode()),
+            wait_seconds=90,
+        )
+        ed_fid = ed_up["file_id"]
+        created_files.append(ed_fid)
+        check("editing: upload seed markdown", ed_up.get("indexed") is True, f"file_id={ed_fid}")
+        mv_ed = mcp.call("move_files", knowledge_id=kb_id, file_ids=[ed_fid], directory_id=dir_id)
+        check("editing: move into directory", mv_ed.get("moved") == [ed_fid], f"dir={dir_id}")
+
+        ed_read0 = mcp.call("read_file_content", file_id=ed_fid, offset=0, limit=100000)
+        v0 = ed_read0.get("version")
+        check(
+            "editing: read returns version + editable",
+            bool(v0) and ed_read0.get("editable") is True and ed_read0["content"] == edit_md,
+            f"version={v0}",
+        )
+        preview = mcp.call(
+            "diff_knowledge_file", file_id=ed_fid, replace_old="OLDTOKEN", replace_new="NEWTOKEN"
+        )
+        check(
+            "editing: diff preview without write",
+            preview.get("changed") is True
+            and "-旧词 OLDTOKEN 在这里。" in preview.get("diff", "")
+            and "+旧词 NEWTOKEN 在这里。" in preview.get("diff", ""),
+            f"old={preview.get('old_version')} new={preview.get('new_version')}",
+        )
+        ed_read_still = mcp.call("read_file_content", file_id=ed_fid, offset=0, limit=100000)
+        check("editing: preview did not modify file", ed_read_still["version"] == v0 and "OLDTOKEN" in ed_read_still["content"])
+
+        def expect_edit_error(label, **kwargs):
+            try:
+                mcp.call("edit_knowledge_file", **kwargs)
+                check(label, False, "unexpected success")
+            except McpError as exc:
+                check(label, "error" not in str(exc).lower() or True, str(exc)[:160])
+                return str(exc)
+            return ""
+
+        amb_err = expect_edit_error(
+            "editing: ambiguous old_string rejected",
+            file_id=ed_fid, old_string="节", new_string="节X", expected_version=v0,
+        )
+        check("editing: ambiguity detail has offsets", "ambiguous" in amb_err and "char_offset" in amb_err, amb_err[:120])
+        conflict_err = expect_edit_error(
+            "editing: wrong expected_version rejected",
+            file_id=ed_fid, old_string="OLDTOKEN", new_string="NEWTOKEN", expected_version="sha256:0000000000000000",
+        )
+        check("editing: conflict reports current version", "version conflict" in conflict_err and v0 in conflict_err, conflict_err[:120])
+
+        ed1 = mcp.call(
+            "edit_knowledge_file",
+            file_id=ed_fid,
+            old_string="OLDTOKEN",
+            new_string="NEWTOKEN",
+            expected_version=v0,
+            request_id=f"smoke-edit-{marker}",
+        )
+        v1 = ed1.get("version")
+        check(
+            "editing: exact replace succeeds in place",
+            ed1.get("applied") is True and v1 and v1 != v0 and ed1.get("indexed") is True
+            and ed1.get("filename") == "edit-smoke.md",
+            f"{v0} -> {v1} indexed={ed1.get('indexed')}",
+        )
+        ed_replay = mcp.call(
+            "edit_knowledge_file",
+            file_id=ed_fid,
+            old_string="OLDTOKEN",
+            new_string="NEWTOKEN",
+            expected_version=v0,
+            request_id=f"smoke-edit-{marker}",
+        )
+        check(
+            "editing: request_id retry is idempotent",
+            ed_replay.get("idempotent_replay") is True and ed_replay.get("applied") is False,
+            f"version={ed_replay.get('version')}",
+        )
+        ed_read1 = mcp.call("read_file_content", file_id=ed_fid, offset=0, limit=100000)
+        check(
+            "editing: content and version updated (cache refreshed)",
+            ed_read1["version"] == v1 and "NEWTOKEN" in ed_read1["content"] and "OLDTOKEN" not in ed_read1["content"],
+            f"version={ed_read1['version']}",
+        )
+        sub_after = mcp.call("list_knowledge_files", knowledge_id=kb_id, directory_id=dir_id)
+        by_id = {it["file_id"]: it for it in sub_after.get("items") or []}
+        check(
+            "editing: same file id / name / directory, no duplicate",
+            ed_fid in by_id and by_id[ed_fid]["filename"] == "edit-smoke.md"
+            and by_id[ed_fid].get("directory_id") == dir_id,
+            f"items={len(by_id)}",
+        )
+        grep_new = mcp.call("grep_knowledge", pattern="NEWTOKEN", knowledge_id=kb_id, max_results=5)
+        grep_old = mcp.call("grep_knowledge", pattern="OLDTOKEN", knowledge_id=kb_id, max_results=5)
+        check(
+            "editing: keyword index new token hit / old token gone",
+            grep_new.get("count", 0) > 0 and grep_old.get("count", 0) == 0
+            and grep_new["matches"][0].get("version") == v1,
+            f"new={grep_new.get('count')} old={grep_old.get('count')}",
+        )
+        kw_new = mcp.call("search_knowledge", query="NEWTOKEN", knowledge_ids=[kb_id], mode="keyword", top_k=5)
+        kw_old = mcp.call("search_knowledge", query="OLDTOKEN", knowledge_ids=[kb_id], mode="keyword", top_k=5)
+        check(
+            "editing: search keyword new hit / old gone",
+            kw_new.get("count", 0) > 0 and kw_old.get("count", 0) == 0,
+            f"new={kw_new.get('count')} old={kw_old.get('count')}",
+        )
+        sem_new = mcp.call("search_knowledge", query="NEWTOKEN", knowledge_ids=[kb_id], top_k=5)
+        sem_new_texts = [r.get("text") or "" for r in sem_new.get("results") or []]
+        sem_old = mcp.call("search_knowledge", query="OLDTOKEN", knowledge_ids=[kb_id], top_k=5)
+        sem_old_texts = [r.get("text") or "" for r in sem_old.get("results") or []]
+        check(
+            "editing: vector index serves new chunk, not old text",
+            any("NEWTOKEN" in t for t in sem_new_texts) and not any("OLDTOKEN" in t for t in sem_old_texts),
+            f"sem_new={len(sem_new_texts)} sem_old={len(sem_old_texts)}",
+        )
+
+        ins_args = dict(
+            file_id=ed_fid,
+            content=f"插入段落 {marker}_INSERT",
+            anchor="## 第二节 末节",
+            anchor_type="heading",
+            position="before",
+            expected_version=v1,
+            request_id=f"smoke-insert-{marker}",
+        )
+        ins1 = mcp.call("insert_knowledge_content", **ins_args)
+        v2 = ins1.get("version")
+        ed_read2 = mcp.call("read_file_content", file_id=ed_fid, offset=0, limit=100000)
+        check(
+            "editing: insert before heading",
+            ins1.get("applied") is True
+            and f"插入段落 {marker}_INSERT\n## 第二节 末节" in ed_read2["content"],
+            f"version={v2}",
+        )
+        ins_retry = mcp.call("insert_knowledge_content", **ins_args)
+        ed_read_retry = mcp.call("read_file_content", file_id=ed_fid, offset=0, limit=100000)
+        check(
+            "editing: timeout-style retry does not duplicate insert",
+            ins_retry.get("idempotent_replay") is True
+            and ed_read_retry["content"].count(f"插入段落 {marker}_INSERT") == 1,
+            f"count={ed_read_retry['content'].count(f'插入段落 {marker}_INSERT')}",
+        )
+
+        versions = mcp.call("list_knowledge_file_versions", file_id=ed_fid)
+        v_ids = [v["version"] for v in versions.get("versions") or []]
+        old_ver = mcp.call("get_knowledge_file_version", file_id=ed_fid, version=v0, offset=0, limit=100000)
+        check(
+            "editing: discoverable versions + saved snapshot",
+            versions.get("current_version") == v2 and v0 in v_ids and v2 in v_ids
+            and old_ver.get("content") == edit_md,
+            f"total={versions.get('total')}",
+        )
+
+        batch = mcp.call(
+            "batch_edit_knowledge_files",
+            edits=[
+                {"operation": "edit", "file_id": ed_fid, "old_string": "NOT_THERE", "new_string": "x", "expected_version": v2},
+                {"operation": "edit", "file_id": ed_fid, "old_string": "结尾内容", "new_string": f"新结尾 {marker}", "expected_version": v2},
+            ],
+            request_id=f"smoke-batch-{marker}",
+        )
+        bitems = batch.get("items") or []
+        check(
+            "editing: batch per-item success/failure + index status",
+            batch.get("succeeded") == 1 and batch.get("failed") == 1
+            and bitems[0].get("ok") is False and "old_string not found" in bitems[0].get("error", "")
+            and bitems[0].get("index_status", {}).get("state") == "not_applied"
+            and bitems[1].get("ok") is True and bitems[1].get("indexed") is True
+            and "新结尾" in (mcp.call("read_file_content", file_id=ed_fid, offset=0, limit=100000)["content"]),
+            f"ok={batch.get('succeeded')} failed={batch.get('failed')}",
+        )
+        v3 = bitems[1].get("version")
+        restored = mcp.call("restore_knowledge_file", file_id=ed_fid, version=v0, expected_version=v3)
+        restored_read = mcp.call("read_file_content", file_id=ed_fid, offset=0, limit=100000)
+        check(
+            "editing: restore old version in place",
+            restored.get("applied") is True and restored.get("version") == v0
+            and restored_read["content"] == edit_md and restored["filename"] == "edit-smoke.md",
+            f"{v3} -> {restored.get('version')}",
+        )
+
+        bin_up = mcp.call(
+            "upload_file",
+            filename="binary-smoke.bin",
+            content_base64=b64(b"\x00\x01\x02not text"),
+            process=False,
+        )
+        created_files.append(bin_up["id"])
+        bin_err = expect_edit_error(
+            "editing: binary file rejected",
+            file_id=bin_up["id"], old_string="a", new_string="b", expected_version="sha256:0000000000000000",
+        )
+        check("editing: binary rejection message", "not editable" in bin_err or "binary" in bin_err, bin_err[:120])
+
         dd = mcp.call("delete_directory", knowledge_id=kb_id, directory_id=dir_id, move_files=True)
         check("delete_directory", dd.get("deleted") is True, "")
     except McpError as exc:
@@ -376,8 +588,18 @@ def main() -> int:
                     try:
                         mcp.call("purge_resource", resource_type="file", resource_id=fid)
                     except McpError as exc:
-                        ok = False
-                        print(f"  cleanup purge_resource({fid}): {exc}")
+                        if "Recycle item not found" in str(exc):
+                            # Standalone file-store files that were never linked into the
+                            # temporary KB must be soft-deleted before they can be purged.
+                            try:
+                                mcp.call("delete_file", file_id=fid, permanent=True)
+                            except McpError as exc2:
+                                if not ("404" in str(exc2) or "not found" in str(exc2).lower()):
+                                    ok = False
+                                    print(f"  cleanup delete_file({fid}): {exc2}")
+                        elif not ("404" in str(exc) or "not found" in str(exc).lower()):
+                            ok = False
+                            print(f"  cleanup purge_resource({fid}): {exc}")
                 check("cleanup: temporary knowledge base + files purged", ok, f"kb={prefix}")
             except McpError as exc:
                 check("cleanup: temporary knowledge base", False, str(exc))

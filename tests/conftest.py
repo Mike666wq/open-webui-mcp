@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -75,7 +76,7 @@ class FakeMCP:
         return deco
 
 
-def make_env(handler):
+def make_env(handler, state_dir: str | None = None):
     router = Router(handler)
     client = OpenWebUIClient(
         "http://192.168.31.60:3000", "sk-test-token", transport=httpx.MockTransport(router)
@@ -85,6 +86,7 @@ def make_env(handler):
         openwebui_base_url="http://192.168.31.60:3000",
         openwebui_token="sk-test-token",
         mcp_token="m" * 32,
+        state_dir=state_dir or tempfile.mkdtemp(prefix="open-webui-mcp-test-state-"),
     )
     register_all(mcp, client, settings)
     return mcp.tools, router, client

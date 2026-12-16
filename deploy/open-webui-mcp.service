@@ -10,6 +10,9 @@ User=openwebui-mcp
 Group=openwebui-mcp
 WorkingDirectory=/opt/open-webui-mcp
 EnvironmentFile=/opt/open-webui-mcp/private/env
+Environment=OPENWEBUI_MCP_STATE_DIR=/var/lib/open-webui-mcp
+StateDirectory=open-webui-mcp
+StateDirectoryMode=0700
 ExecStart=/opt/open-webui-mcp/venv/bin/python -B -m openwebui_mcp
 Restart=on-failure
 RestartSec=5

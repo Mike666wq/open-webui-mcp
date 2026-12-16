@@ -190,6 +190,7 @@ async def grep_targets(
                     "knowledge_id": t.get("knowledge_id"),
                     "directory_id": t.get("directory_id"),
                     "kind": doc.kind,
+                    "version": doc.version,
                     "page": doc.page_at(f["char_offset"]),
                     **f,
                 }
@@ -239,7 +240,9 @@ def register(mcp, client) -> None:
         offset_chunk+limit_chunk) with index, char_start/char_end and a next_offset_chunk
         cursor. Works for markdown/text and for pptx/docx/pdf (text extracted server-side,
         with slide/page numbers). open-webui does not expose stored vector chunks, so
-        chunks here are a fixed-size segmentation of the extracted text.
+        chunks here are a fixed-size segmentation of the extracted text. Returns `version`
+        for the content (use it as expected_version when editing a text/Markdown file
+        online with edit_knowledge_file / insert_knowledge_content / replace_knowledge_file).
         """
         offset_chunk = max(0, int(offset_chunk))
         limit_chunk = max(1, min(int(limit_chunk), 50))
@@ -264,6 +267,8 @@ def register(mcp, client) -> None:
             "file_id": file_id,
             "filename": doc.filename,
             "kind": doc.kind,
+            "version": doc.version,
+            "editable": doc.kind in ("markdown", "text"),
             "total_length": doc.total_length,
             "chunk_size": chunk_size,
             "overlap": overlap,
@@ -304,6 +309,7 @@ def register(mcp, client) -> None:
         directory_id; "" = root, recursive=true includes subdirectories), or all
         knowledge bases when both are omitted. Paginate with offset + max_results
         (has_more / next_offset). pptx/docx/pdf are text-extracted server-side and cached.
+        Matches include `version` (use as expected_version for online in-place edits).
         """
         if not pattern:
             raise ValueError("pattern must not be empty")
@@ -361,8 +367,9 @@ def register(mcp, client) -> None:
         (+ optional directory_id: "" = root; recursive=true includes subdirectories).
         Reads up to max_files files starting at `cursor`, each returning up to `limit`
         chars from `offset`, stopping when max_total_chars is reached. Returns items with
-        content/kind/total_length/has_more/next_offset and `next_cursor` for the next call
-        (may be "<file>:<char offset>" when a file was cut mid-way — pass it back as-is).
+        content/kind/version/total_length/has_more/next_offset and `next_cursor` for the next
+        call (may be "<file>:<char offset>" when a file was cut mid-way — pass it back as-is).
+        Use each item's `version` as expected_version for online in-place edits.
         """
         max_files = max(1, min(int(max_files), 50))
         limit = max(1, min(int(limit), MAX_READ_LIMIT))
@@ -434,6 +441,8 @@ def register(mcp, client) -> None:
                     "knowledge_id": t.get("knowledge_id"),
                     "directory_id": t.get("directory_id"),
                     "kind": doc.kind,
+                    "version": doc.version,
+                    "editable": doc.kind in ("markdown", "text"),
                     "content": content,
                     "offset": start,
                     "length": len(content),

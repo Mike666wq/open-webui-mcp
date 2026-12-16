@@ -754,6 +754,7 @@ def register(mcp, client) -> None:
                         "match_offset": m.get("match_offset"),
                         "match": m.get("match"),
                         "page": m.get("page"),
+                        "version": m.get("version"),
                         "via": "keyword",
                         "url": _kb_url(client, m.get("knowledge_id")) if m.get("knowledge_id") else None,
                         "content_url": client.ui_url(f"/api/v1/files/{m.get('file_id')}/content")

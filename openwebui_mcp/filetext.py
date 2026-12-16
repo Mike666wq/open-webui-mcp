@@ -9,6 +9,7 @@ repeated reads/greps do not re-download or re-parse large decks.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import re
 import time
@@ -81,6 +82,10 @@ class ExtractedDoc:
                 return span.page
         return None
 
+    @property
+    def version(self) -> str:
+        return content_version(self.text)
+
     def page_spans_json(self) -> list[dict[str, Any]]:
         return [
             {"page": s.page, "start": s.start, "end": s.end, "chars": s.chars}
@@ -100,6 +105,23 @@ _cache_lock = asyncio.Lock()
 
 def clear_cache() -> None:
     _cache.clear()
+
+
+def invalidate_cache(file_id: str | None = None) -> None:
+    """Drop cached extraction for one file (or all files after an in-place edit)."""
+    if file_id is None:
+        _cache.clear()
+    else:
+        _cache.pop(file_id, None)
+
+
+def content_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def content_version(text: str) -> str:
+    """Opaque short content version shown by read tools and accepted by edit tools."""
+    return "sha256:" + content_sha256(text)[:16]
 
 
 def _cache_stamp(meta: dict[str, Any] | None, fallback: str | None) -> str:
