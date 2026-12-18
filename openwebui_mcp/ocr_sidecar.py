@@ -28,7 +28,9 @@ def recognized_pages(raw: bytes) -> list[str] | None:
             return None
         from pypdf import PdfReader
         pdf = PdfReader(io.BytesIO(raw))
-        if pdf.is_encrypted or len(pdf.pages) != len(pages):
+        # Some readable PDFs set encryption flags for editing restrictions.
+        # A locked file will fail page access and use the ordinary parser.
+        if len(pdf.pages) != len(pages):
             return None
         # Preserve searchable native lines, including headings on mixed scan/text pages.
         for i, page in enumerate(pages):
