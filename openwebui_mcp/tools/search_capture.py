@@ -17,6 +17,7 @@ from pydantic import Field
 from .knowledge import (
     WaitSeconds,
     _kb_url,
+    _semantic_score,
     _upload_file_bytes,
     _wait_for_index,
 )
@@ -239,9 +240,7 @@ async def _semantic_search(
             filename = (
                 meta.get("source") or meta.get("name") or meta.get("title") or file_id
             )
-            score = None
-            if isinstance(dist, (int, float)):
-                score = round(1.0 - float(dist), 4)
+            score = _semantic_score(meta, dist)
             start = meta.get("start_index")
             start = start if isinstance(start, int) else None
             chunk_id = meta.get("_chunk_hash") or (

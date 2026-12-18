@@ -158,6 +158,100 @@ async def test_search_everywhere_all_sources_and_dedupe():
     assert "error" not in status
 
 
+async def test_semantic_scores_preserve_knowledge_pages_and_rank_unified_hits():
+    def handler(rec):
+        assert rec.path == "/api/v1/retrieval/query/collection"
+        return json_resp(
+            {
+                "documents": [["zero", "high", "legacy", "unknown"]],
+                "metadatas": [[{"score": 0}, {"score": 0.92345}, {"score": "bad"}, None]],
+                "distances": [[0, 0.92345, 0.2]],
+            }
+        )
+
+    tools, _, _ = make_env(handler)
+    page = await tools["search_knowledge"]("q", knowledge_ids=["k1"], top_k=2)
+    assert [(r["score"], r["distance"]) for r in page["results"]] == [(0, 0), (0.9234, 0.92345)]
+    assert page["has_more"] and page["next_offset"] == 2
+    last = await tools["search_knowledge"]("q", knowledge_ids=["k1"], top_k=2, offset=2)
+    assert [r["score"] for r in last["results"]] == [0.8, None]
+    assert not last["has_more"] and last["next_offset"] is None
+
+    unified = await tools["search_everywhere"]("q", sources="knowledge", knowledge_ids=["k1"], top_k=4)
+    assert [(r["snippet"], r["score"]) for r in unified["results"]] == [
+        ("high", 0.9234), ("legacy", 0.8), ("zero", 0), ("unknown", None)
+    ]
+
+
+async def test_hybrid_mode_uses_metadata_score_without_inverting_and_keeps_fields():
+    def handler(rec):
+        if rec.method == "GET" and rec.path == "/api/v1/knowledge/k1/files":
+            return json_resp(
+                {
+                    "items": [
+                        {
+                            "id": "f1",
+                            "filename": "a.md",
+                            "meta": {"name": "a.md", "size": 8},
+                        }
+                    ],
+                    "total": 1,
+                    "directories": [],
+                }
+            )
+        if rec.method == "GET" and rec.path == "/api/v1/knowledge/k1/documents/f1":
+            return json_resp(
+                {
+                    "file_id": "f1",
+                    "filename": "a.md",
+                    "content": "plain text",
+                    "version": "v1",
+                    "attachments": [],
+                    "index_state": "ready",
+                }
+            )
+        if rec.method == "GET" and rec.path == "/api/v1/files/f1":
+            return json_resp(
+                {
+                    "id": "f1",
+                    "filename": "a.md",
+                    "meta": {"name": "a.md", "size": 8, "content_type": "text/markdown"},
+                }
+            )
+        if rec.method == "GET" and rec.path == "/api/v1/files/f1/data/content":
+            return json_resp({"content": "plain text"})
+        assert rec.method == "POST" and rec.path == "/api/v1/retrieval/query/collection"
+        return json_resp(
+            {
+                "documents": [["hybrid chunk"]],
+                "metadatas": [[{"score": 0.91, "file_id": "f1", "source": "a.md", "collection_name": "k1"}]],
+                "distances": [[0.09]],
+            }
+        )
+
+    tools, _, _ = make_env(handler)
+    res = await tools["search_knowledge"]("q", knowledge_ids=["k1"], mode="hybrid", top_k=5)
+    assert res["mode"] == "hybrid" and res["count"] == 1
+    hit = res["results"][0]
+    assert hit["via"] == "semantic" and hit["score"] == 0.91 and hit["distance"] == 0.09
+
+
+def test_semantic_score_finite_edge_cases_and_fallback():
+    from openwebui_mcp.tools.knowledge import _semantic_score
+
+    assert _semantic_score({"score": 0}, 0.9) == 0.0
+    assert _semantic_score({"score": 0.8}, 0.1) == 0.8
+    assert _semantic_score({"score": True}, 0.25) == 0.75
+    assert _semantic_score({"score": "0.8"}, 0.25) == 0.75
+    assert _semantic_score({"score": float("nan")}, 0.25) == 0.75
+    assert _semantic_score({"score": float("inf")}, 0.25) == 0.75
+    assert _semantic_score({}, 0.25) == 0.75
+    assert _semantic_score({}, bool(True)) is None
+    assert _semantic_score({}, float("nan")) is None
+    assert _semantic_score({}, None) is None
+    assert _semantic_score(None, 0.25) == 0.75
+
+
 async def test_search_everywhere_source_filter_and_snippets():
     tools, router, _ = make_env(_all_sources_handler())
     res = await tools["search_everywhere"]("三次握手", sources="notes", include_snippets=False)
