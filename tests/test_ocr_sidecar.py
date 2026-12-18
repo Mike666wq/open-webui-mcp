@@ -26,6 +26,21 @@ def sample(tmp_path, monkeypatch):
     return raw, path, data
 
 
+@pytest.mark.parametrize('locked', [False, True])
+def test_pdf_page_access_controls_ocr(sample, locked):
+    _, path, data = sample
+    writer = PdfWriter()
+    for _ in range(2):
+        writer.add_blank_page(width=200, height=200)
+    writer.encrypt('locked-fixture' if locked else '', owner_password='fixture-owner')
+    stream = io.BytesIO()
+    writer.write(stream)
+    raw = stream.getvalue()
+    data['sha256'] = hashlib.sha256(raw).hexdigest()
+    path.with_name(data['sha256'] + '.json').write_text(json.dumps(data))
+    assert recognized_pages(raw) == (None if locked else data['pages'])
+
+
 def test_ocr_by_content_only(sample, monkeypatch):
     raw, path, data = sample
     assert recognized_pages(raw) == data['pages']
