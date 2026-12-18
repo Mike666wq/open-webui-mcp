@@ -273,8 +273,8 @@
 | `filename` | 来源文件名（`meta.source` / `name` / `title` / `file_id` 兜底） |
 | `file_id` | 文件 id |
 | `knowledge_id` | 所属知识库 id |
-| `score` | `round(1 - distance, 4)`，越大越相关 |
-| `distance` | 原始距离 |
+| `score` | 越大越相关。优先使用有限数值 `metadata.score`（含 0），否则用有限距离计算 `1 - distance`。结果保留四位小数，两者均无效时为 `null` |
+| `distance` | 后端 `distances` 原值，混合检索时可能是相关度 |
 | `chunk_start_index` | chunk 在文件抽取正文里的起始字符偏移（`metadata.start_index`） |
 | `chunk_char_length` | 该 chunk 的字符数 |
 | `chunk_hash` | `metadata._chunk_hash` |
@@ -656,7 +656,7 @@ embedding / ASR 按需服务的状态（运行地址、加载状态、空闲倒�
   - `kind`：`"note"` | `"knowledge_chunk"` | `"recording"`
   - 公共字段：`id`、`title`、`snippet`（`include_snippets=false` 时省略）、`url`
   - `note`：`tags[]`、`created_at`、`updated_at`；`id` = note id，`url` = `/notes/<id>`
-  - `knowledge_chunk`：`score`（语义结果 0–1，关键词结果 `null`）、`via`（`semantic` / `keyword`）、
+  - `knowledge_chunk`：`score`（语义结果按 `search_knowledge` 同样规则计算，按分数降序排列，无分数的排在最后，关键词结果为 `null`）、`via`（`semantic` / `keyword`）、
     `knowledge_id`、`file_id`、`filename`、`content_url`；语义结果另有 `chunk_start_index` / `chunk_char_length`，
     关键词结果另有 `line_number` / `char_offset` / `match` / `page`；`id` = `metadata._chunk_hash`（语义）或 `kw:<file_id>:<char_offset>`（关键词）
   - `recording`：`state`、`note_id`、`note_url?`、`created_at`、`updated_at`；`url` = `/notes/recordings?id=<id>`

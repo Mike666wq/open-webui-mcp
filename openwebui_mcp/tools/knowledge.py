@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import mimetypes
 import time
 import uuid
@@ -25,6 +26,26 @@ WaitSeconds = Annotated[
         "with indexed=false). Default 30."
     ),
 ]
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _semantic_score(metadata: dict[str, Any] | None, distance: Any) -> float | None:
+    # Hybrid retrieval also puts relevance in distances. Only invert legacy distances.
+    data = metadata if isinstance(metadata, dict) else {}
+    score = _finite_number(data.get("score"))
+    if score is not None:
+        return round(score, 4)
+    dist = _finite_number(distance)
+    return round(1.0 - dist, 4) if dist is not None else None
 
 
 def _kb_url(client, kb_id: str) -> str:
@@ -849,9 +870,7 @@ def register(mcp, client) -> None:
                     continue
                 if needle and needle not in str(filename or "").lower():
                     continue
-                score = None
-                if isinstance(dist, (int, float)):
-                    score = round(1.0 - float(dist), 4)
+                score = _semantic_score(meta, dist)
                 start_index = meta.get("start_index")
                 sem_results.append(
                     {

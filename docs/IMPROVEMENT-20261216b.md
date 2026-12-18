@@ -37,7 +37,7 @@
   （命中位置前后 240 字，压平空白）。
 - **knowledge**：
   1. 语义：`POST /api/v1/retrieval/query/collection`，`collection_names` = 给定 `knowledge_ids` 或全部知识库，
-     `k = max_per_source`（上限 50）。结果带 `score = round(1 - distance, 4)`、`via="semantic"`、
+     `k = max_per_source`（上限 50）。结果带 `score`（优先取 `metadata.score`，无有效分数时按 `1 - distance` 换算）、`via="semantic"`、
      `chunk_start_index` / `chunk_char_length`、`knowledge_id` / `file_id` / `filename`、`id=metadata._chunk_hash`。
   2. 关键词补查：对语义命中的文件（最多 10 个）调 `grep_targets`（多词查询按 `|` 正则、`context_lines=1`），
      `via="keyword"`、`id="kw:<file_id>:<char_offset>"`，限时 20s（超时只在 `detail.keyword.timed_out=true` 标记）。
