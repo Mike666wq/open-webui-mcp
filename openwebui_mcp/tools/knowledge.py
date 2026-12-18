@@ -119,8 +119,13 @@ async def _upload_file_bytes(
     return uploaded
 
 
-async def _kb_files_all(client, knowledge_id: str) -> list[dict[str, Any]]:
+async def _kb_files_all_with_dirs(
+    client, knowledge_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Page all KB files once, also capturing directory trees from the first response."""
     items: list[dict[str, Any]] = []
+    directories: list[dict[str, Any]] = []
+    has_directories_key = False
     page = 1
     while True:
         res = await client.get(
@@ -128,6 +133,9 @@ async def _kb_files_all(client, knowledge_id: str) -> list[dict[str, Any]]:
             params={"page": page, "limit": 100},
         )
         batch = res.get("items") or []
+        if page == 1 and isinstance(res, dict) and "directories" in res:
+            has_directories_key = True
+            directories = res.get("directories") or []
         items.extend(batch)
         total = res.get("total")
         if not batch or len(items) >= int(total or 0):
@@ -135,6 +143,11 @@ async def _kb_files_all(client, knowledge_id: str) -> list[dict[str, Any]]:
         page += 1
         if page > 100:
             break
+    return items, directories, has_directories_key
+
+
+async def _kb_files_all(client, knowledge_id: str) -> list[dict[str, Any]]:
+    items, _directories, _has = await _kb_files_all_with_dirs(client, knowledge_id)
     return items
 
 
@@ -713,11 +726,16 @@ def register(mcp, client) -> None:
         targets: list[dict[str, Any]] | None = None
         if mode in ("keyword", "hybrid") or filtered:
             if file_ids:
-                targets = await targets_for_file_ids(client, file_ids)
+                targets = await targets_for_file_ids(
+                    client, file_ids, names[0] if len(names) == 1 else None
+                )
             else:
+                groups = await asyncio.gather(
+                    *(kb_targets(client, kb_id, directory_id) for kb_id in names)
+                )
                 targets = []
-                for kb_id in names:
-                    targets.extend(await kb_targets(client, kb_id, directory_id))
+                for group in groups:
+                    targets.extend(group)
             if directory_id is not None and file_ids:
                 allowed = {
                     t["file_id"] for t in await kb_targets(client, names[0], directory_id)
@@ -731,15 +749,21 @@ def register(mcp, client) -> None:
                 ]
 
         keyword_hits: list[dict[str, Any]] = []
+        keyword_total = 0
+        keyword_has_more = False
+        keyword_next_offset: int | None = None
         if mode in ("keyword", "hybrid") and targets is not None:
             gr = await grep_targets(
                 client,
                 targets,
                 query,
                 context_lines=1,
-                max_results=top_k + offset + (top_k if mode == "hybrid" else 0),
-                offset=0,
+                max_results=top_k if mode == "keyword" else top_k + offset + top_k,
+                offset=offset if mode == "keyword" else 0,
             )
+            keyword_total = int(gr.get("total_matches") or 0)
+            keyword_has_more = bool(gr.get("has_more"))
+            keyword_next_offset = gr.get("next_offset")
             for m in gr["matches"]:
                 keyword_hits.append(
                     {
@@ -762,16 +786,17 @@ def register(mcp, client) -> None:
                     }
                 )
         if mode == "keyword":
-            page_hits = keyword_hits[offset:offset + top_k]
+            page_hits = keyword_hits
             return {
                 "query": query,
                 "mode": "keyword",
                 "collections": names,
                 "top_k": top_k,
                 "offset": offset,
+                "total_matches": keyword_total,
                 "count": len(page_hits),
-                "has_more": len(keyword_hits) > offset + top_k,
-                "next_offset": offset + top_k if len(keyword_hits) > offset + top_k else None,
+                "has_more": keyword_has_more,
+                "next_offset": keyword_next_offset,
                 "results": page_hits,
             }
         if not names:
@@ -861,7 +886,10 @@ def register(mcp, client) -> None:
 
         # hybrid: semantic results first, then keyword hits not already covered.
         combined = sem_results + keyword_hits
-        page_results = combined[offset:offset + top_k * 2]
+        page_size = top_k * 2
+        page_results = combined[offset:offset + page_size]
+        keyword_more = keyword_total > len(keyword_hits)
+        has_more = len(combined) > offset + page_size or keyword_more
         return {
             "query": query,
             "mode": "hybrid",
@@ -869,7 +897,7 @@ def register(mcp, client) -> None:
             "top_k": top_k,
             "offset": offset,
             "count": len(page_results),
-            "has_more": len(combined) > offset + top_k * 2,
-            "next_offset": offset + top_k * 2 if len(combined) > offset + top_k * 2 else None,
+            "has_more": has_more,
+            "next_offset": offset + page_size if has_more else None,
             "results": page_results,
         }

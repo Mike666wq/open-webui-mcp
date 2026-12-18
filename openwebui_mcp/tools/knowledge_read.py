@@ -18,20 +18,55 @@ from ..filetext import (
     extract_document,
     find_line_matches,
     get_file_meta,
+    normalize_prefetched_meta,
+    scan_line_matches,
 )
 
-GREP_CONCURRENCY = 4
+GREP_CONCURRENCY = 8
+META_CONCURRENCY = 8
 
 
 def _target_from_kb_item(knowledge_id: str, item: dict[str, Any]) -> dict[str, Any]:
     meta = item.get("meta") or {}
+    file_id = item.get("id") or item.get("file_id")
+    filename = item.get("filename") or meta.get("name")
+    prefetched = dict(item)
+    prefetched["id"] = file_id
+    prefetched["filename"] = filename
+    prefetched["knowledge_id"] = item.get("knowledge_id") or knowledge_id
     return {
-        "file_id": item.get("id") or item.get("file_id"),
-        "filename": item.get("filename") or meta.get("name"),
+        "file_id": file_id,
+        "filename": filename,
         "knowledge_id": knowledge_id,
         "directory_id": item.get("directory_id") or None,
         "size": meta.get("size"),
+        "file_meta": prefetched,
     }
+
+
+def _directory_scope_from_dirs(
+    directories: list[dict[str, Any]], directory_id: str | None, recursive: bool
+) -> set[str | None] | None:
+    if directory_id is None:
+        return None
+    if directory_id == "":
+        return {None}
+    allowed: set[str | None] = {directory_id}
+    if not recursive:
+        return allowed
+    children: dict[str | None, list[str]] = {}
+    for d in directories:
+        did = d.get("id")
+        if did:
+            children.setdefault(d.get("parent_id") or None, []).append(did)
+    stack = [directory_id]
+    while stack:
+        cur = stack.pop()
+        for child in children.get(cur, []):
+            if child not in allowed:
+                allowed.add(child)
+                stack.append(child)
+    return allowed
 
 
 async def _directory_scope(
@@ -53,19 +88,7 @@ async def _directory_scope(
         dirs = res.get("directories") or []
     except Exception:
         dirs = []
-    children: dict[str | None, list[str]] = {}
-    for d in dirs:
-        did = d.get("id")
-        if did:
-            children.setdefault(d.get("parent_id") or None, []).append(did)
-    stack = [directory_id]
-    while stack:
-        cur = stack.pop()
-        for child in children.get(cur, []):
-            if child not in allowed:
-                allowed.add(child)
-                stack.append(child)
-    return allowed
+    return _directory_scope_from_dirs(dirs, directory_id, recursive)
 
 
 async def kb_targets(
@@ -76,10 +99,18 @@ async def kb_targets(
     recursive: bool = True,
 ) -> list[dict[str, Any]]:
     """All files of a knowledge base, optionally limited to one directory (incl. children)."""
-    from .knowledge import _kb_files_all
+    from .knowledge import _kb_files_all_with_dirs
 
-    items = await _kb_files_all(client, knowledge_id)
-    allowed = await _directory_scope(client, knowledge_id, directory_id, recursive)
+    items, directories, has_dirs = await _kb_files_all_with_dirs(client, knowledge_id)
+    if directory_id is None:
+        allowed = None
+    elif directory_id == "":
+        allowed = {None}
+    elif has_dirs:
+        # Reuse the directory tree from the same listing call (no extra probe request).
+        allowed = _directory_scope_from_dirs(directories, directory_id, recursive)
+    else:
+        allowed = await _directory_scope(client, knowledge_id, directory_id, recursive)
     out: list[dict[str, Any]] = []
     for it in items:
         if not it.get("id"):
@@ -93,20 +124,31 @@ async def kb_targets(
 async def targets_for_file_ids(
     client, file_ids: list[str], knowledge_id: str | None = None
 ) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for fid in file_ids:
-        meta = await get_file_meta(client, fid)
+    sem = asyncio.Semaphore(META_CONCURRENCY)
+
+    async def fetch(fid: str):
+        async with sem:
+            meta = await get_file_meta(client, fid)
         m = meta.get("meta") if isinstance(meta.get("meta"), dict) else {}
-        out.append(
-            {
-                "file_id": fid,
-                "filename": meta.get("filename") or m.get("name"),
-                "knowledge_id": knowledge_id,
-                "directory_id": None,
-                "size": m.get("size"),
-            }
-        )
-    return out
+        prefetched = dict(meta) if isinstance(meta, dict) else {}
+        prefetched["id"] = fid
+        prefetched["filename"] = meta.get("filename") or m.get("name")
+        if knowledge_id:
+            prefetched["knowledge_id"] = knowledge_id
+        return {
+            "file_id": fid,
+            "filename": meta.get("filename") or m.get("name"),
+            "knowledge_id": knowledge_id,
+            "directory_id": None,
+            "size": m.get("size"),
+            "file_meta": prefetched,
+        }
+
+    unique_ids = list(dict.fromkeys(file_ids))
+    fetched = await asyncio.gather(*(fetch(fid) for fid in unique_ids))
+    by_id = dict(zip(unique_ids, fetched))
+    # Preserve caller order and duplicates, while only fetching each file's metadata once.
+    return [{**by_id[fid]} for fid in file_ids]
 
 
 async def all_kb_ids(client) -> list[str]:
@@ -152,22 +194,41 @@ async def grep_targets(
     regex = compile_pattern(pattern, is_regex=is_regex, case_sensitive=case_sensitive)
 
     sem = asyncio.Semaphore(GREP_CONCURRENCY)
+    fetch_cache: dict[tuple[str, str], asyncio.Task] = {}
 
-    async def scan(t: dict[str, Any]):
+    async def load_doc(t: dict[str, Any]):
         async with sem:
             try:
                 doc = await extract_document(
-                    client, t["file_id"], filename=t.get("filename"), size=t.get("size"), knowledge_id=t.get("knowledge_id")
+                    client,
+                    t["file_id"],
+                    filename=t.get("filename"),
+                    size=t.get("size"),
+                    knowledge_id=t.get("knowledge_id"),
+                    file_meta=t.get("file_meta"),
                 )
-                return t, doc, None
+                return doc, None
             except Exception as exc:  # keep going; report per-file failure
-                return t, None, str(exc)
+                return None, str(exc)
 
-    scanned = await asyncio.gather(*(scan(t) for t in targets))
+    async def scan_unique(t: dict[str, Any]):
+        # Deduplicate identical extraction work inside one grep call (e.g. duplicate file_ids).
+        key = (t.get("knowledge_id") or "", t.get("file_id") or "")
+        task = fetch_cache.get(key)
+        if task is None:
+            task = asyncio.create_task(load_doc(t))
+            fetch_cache[key] = task
+        doc, err = await task
+        return t, doc, err
+
+    scanned = await asyncio.gather(*(scan_unique(t) for t in targets))
 
     matches: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     scanned_ok = 0
+    total_matches = 0
+    page_start = offset
+    page_end = offset + max_results
     for t, doc, err in scanned:
         if doc is None:
             if len(skipped) < 20:
@@ -176,12 +237,18 @@ async def grep_targets(
                 )
             continue
         scanned_ok += 1
-        found = find_line_matches(
+        seen_before = total_matches
+        local_from = max(0, page_start - seen_before)
+        local_to = max(local_from, page_end - seen_before)
+        local_limit = max(0, local_to - local_from)
+        file_total, found = scan_line_matches(
             doc.text,
             regex,
-            max_matches=offset + max_results + 1,
+            collect_from=local_from,
+            collect_limit=local_limit,
             context_lines=context_lines,
         )
+        total_matches += file_total
         for f in found:
             matches.append(
                 {
@@ -195,9 +262,8 @@ async def grep_targets(
                     **f,
                 }
             )
-    total = len(matches)
-    page_matches = matches[offset:offset + max_results]
-    has_more = total > offset + max_results
+    page_matches = matches
+    has_more = total_matches > offset + max_results
     return {
         "pattern": pattern,
         "is_regex": is_regex,
@@ -205,7 +271,7 @@ async def grep_targets(
         "files_scanned": scanned_ok,
         "files_skipped": len(targets) - scanned_ok,
         "skipped": skipped,
-        "total_matches": total,
+        "total_matches": total_matches,
         "offset": offset,
         "count": len(page_matches),
         "max_results": max_results,
@@ -329,10 +395,15 @@ def register(mcp, client) -> None:
                 client, knowledge_id, directory_id, recursive=recursive
             )
         else:
-            for kb_id in await all_kb_ids(client):
-                targets.extend(
-                    await kb_targets(client, kb_id, directory_id, recursive=recursive)
+            kb_ids = await all_kb_ids(client)
+            groups = await asyncio.gather(
+                *(
+                    kb_targets(client, kb_id, directory_id, recursive=recursive)
+                    for kb_id in kb_ids
                 )
+            )
+            for group in groups:
+                targets.extend(group)
         out = await grep_targets(
             client,
             targets,
@@ -424,7 +495,7 @@ def register(mcp, client) -> None:
             t = targets[i]
             try:
                 doc = await extract_document(
-                    client, t["file_id"], filename=t.get("filename"), size=t.get("size"), knowledge_id=t.get("knowledge_id") or knowledge_id
+                    client, t["file_id"], filename=t.get("filename"), size=t.get("size"), knowledge_id=t.get("knowledge_id") or knowledge_id, file_meta=t.get("file_meta")
                 )
             except Exception as exc:
                 errors.append(

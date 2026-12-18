@@ -12,7 +12,7 @@
 - **在线查看 / 检索**：分段读（offset/limit）、批量读（游标 + 字符预算）、chunk 分页、服务端关键词 / 正则 grep；pptx（按幻灯片）/ docx / pdf（按页）在服务端抽取文本，不把整份二进制丢回调用方
 - **无状态 Streamable HTTP**（FastMCP，`/mcp`），`Authorization: Bearer` 鉴权，拒绝浏览器 `Origin`
 - 纯 Python 3.11+，依赖 `mcp`、`httpx`、`uvicorn`、`pypdf`
-- 单测 74 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token，含在线编辑全链路）
+- 单测 80 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token，含在线编辑全链路）
 
 ## 文档
 
@@ -21,6 +21,7 @@
 | [docs/CONNECT-AGENTS.md](docs/CONNECT-AGENTS.md) | **接你的 agent 一页纸**：Claude Code / Codex / Cursor / Cline / 通用 JSON-RPC / magpie hub |
 | [docs/TOOLS.md](docs/TOOLS.md) | 65 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
 | [docs/ONLINE-EDITING.md](docs/ONLINE-EDITING.md) | 在线原地编辑说明：工具、版本 / 并发 / 幂等、历史存储、后端同步补丁与限制 |
+| [docs/SEARCH-PERFORMANCE.md](docs/SEARCH-PERFORMANCE.md) | 全文检索热路径优化、76 文件前后请求数/耗时模拟、使用建议、Reranker 接口与 OCR 缺口评估 |
 | [docs/VERIFICATION-20261216-EDITING.md](docs/VERIFICATION-20261216-EDITING.md) | 在线编辑上线实测记录（直连 / hub、原文同步、清理） |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 工具 → open-webui HTTP API 的映射、请求链路、错误处理 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署（systemd）、目录与权限、升级、回滚、token 轮换 |

@@ -263,7 +263,7 @@
 返回 `via="keyword"` 的结果（`text` 为带上下文的片段、`line_number`、`char_offset`、`match`）。
 `mode="hybrid"`：语义结果在前 + 关键词命中在后（各自带 `via`）。
 
-返回：`{query, mode, collections: [...], top_k, offset, count, has_more, next_offset, results: [...]}`。
+返回：`{query, mode, collections: [...], top_k, offset, total_matches?, count, has_more, next_offset, results: [...]}`（`mode="keyword"` 额外返回精确 `total_matches`）。
 
 语义结果字段：
 
@@ -328,7 +328,8 @@ files_skipped, skipped[], total_matches, offset, count, max_results, has_more, n
 matches: [{file_id, filename, knowledge_id, directory_id, kind, page, line_number, char_offset,
 match_offset, match, line, context}]}`。
 `char_offset` 是该行在抽取正文里的起始偏移，`match_offset` 是命中字符偏移；`page` 为 pptx/pdf 页号。
-抽取失败的单个文件不中断搜索，记入 `skipped`（最多列 20 个）；正文短时缓存（约 10 分钟）加速重复 grep。
+抽取失败的单个文件不中断搜索，记入 `skipped`（最多列 20 个）；正文短时缓存（约 10 分钟，按知识库作用域隔离）加速重复 grep，
+`total_matches` 始终为全量精确计数；性能与缓存/失效细节见 [SEARCH-PERFORMANCE.md](SEARCH-PERFORMANCE.md)。
 
 ```json
 {"pattern": "中断", "knowledge_id": "<kb>", "max_results": 50}
@@ -1002,6 +1003,6 @@ content, offset, length, total_length, has_more, next_offset, content_url}`。
 - pptx / docx / pdf 的正文在 **服务端** 抽取（`--- slide N ---` / `--- page N ---` 分段，带 `pages[]` 字符范围），
   调用方拿到的是文本片段，不是二进制；不支持的二进制（zip/xlsx/图片/音视频）返回
   `binary file not readable: <name> (<type>)` 错误而不是字节流。
-- 抽取结果在服务端内存缓存 10 分钟（最多 96 个文件 / 2400 万字符），重复读 / grep 不重复下载解析。
+- 抽取结果在服务端内存缓存 10 分钟（最多 96 个文件 / 2400 万字符，按知识库作用域隔离），重复读 / grep 不重复下载解析；知识库列表自带 `updated_at`/`hash` 时跳过逐文件元数据请求，写入工具会立即失效缓存。详见 [SEARCH-PERFORMANCE.md](SEARCH-PERFORMANCE.md)。
 - `content_base64` 没有单独的 MCP 侧硬上限（请求体约为文件大小的 1.33 倍）；是否接受由 open-webui
   自身的上传限制决定，上传类调用超时 180s、转写 240s。
