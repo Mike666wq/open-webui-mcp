@@ -17,6 +17,7 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from ..client import OpenWebUIError
+from ..filetext import invalidate_cache
 from ..documents import (
     ATTACHMENT_STATUSES,
     IMAGE_EXTS,
@@ -526,6 +527,7 @@ def register(mcp, client, settings) -> None:
         content = payload.get("content") if isinstance(payload.get("content"), str) else ""
         new_version = str(payload.get("version"))
         applied = new_version != expected
+        invalidate_cache(file_id)
         result = _mutation_dict(
             knowledge_id=knowledge_id,
             file_id=file_id,
@@ -871,6 +873,7 @@ def register(mcp, client, settings) -> None:
         if not isinstance(payload_out.get("content"), str):
             payload_out["content"] = updated
         new_version = str(payload_out.get("version"))
+        invalidate_cache(file_id)
         result = _mutation_dict(
             knowledge_id=knowledge_id,
             file_id=file_id,
@@ -1046,6 +1049,7 @@ def register(mcp, client, settings) -> None:
         if not isinstance(out_payload.get("content"), str):
             out_payload["content"] = updated
         new_version = str(out_payload.get("version"))
+        invalidate_cache(file_id)
         result = _mutation_dict(
             knowledge_id=knowledge_id,
             file_id=file_id,

@@ -103,7 +103,11 @@ _CACHE_TTL_SECONDS = 600.0
 _CACHE_MAX_ENTRIES = 96
 _CACHE_MAX_CHARS = 24_000_000
 
-_cache: "OrderedDict[str, tuple[float, str, ExtractedDoc]]" = OrderedDict()
+# Cache key is (knowledge_id scope, file_id): attachments/index metadata from the
+# document API are resolved per knowledge base, so entries must never leak across
+# knowledge permissions/scopes. Empty scope is used for file-store-only reads.
+_CacheKey = tuple[str, str]
+_cache: "OrderedDict[_CacheKey, tuple[float, str, ExtractedDoc]]" = OrderedDict()
 _cache_lock = asyncio.Lock()
 
 
@@ -112,11 +116,12 @@ def clear_cache() -> None:
 
 
 def invalidate_cache(file_id: str | None = None) -> None:
-    """Drop cached extraction for one file (or all files after an in-place edit)."""
+    """Drop cached extraction for one file (all knowledge scopes) or everything."""
     if file_id is None:
         _cache.clear()
-    else:
-        _cache.pop(file_id, None)
+        return
+    for key in [k for k in _cache if k[1] == file_id]:
+        _cache.pop(key, None)
 
 
 def content_sha256(text: str) -> str:
@@ -135,28 +140,76 @@ def _cache_stamp(meta: dict[str, Any] | None, fallback: str | None) -> str:
         return "?"
     m = meta.get("meta") if isinstance(meta.get("meta"), dict) else meta
     parts = [
-        str(m.get("file_hash") or ""),
+        str(m.get("file_hash") or meta.get("hash") or ""),
         str(m.get("size") or ""),
-        str(meta.get("updated_at") or ""),
+        str(meta.get("updated_at") or m.get("updated_at") or ""),
         str(m.get("name") or meta.get("filename") or ""),
     ]
     return "|".join(parts)
 
 
-def cache_get(file_id: str, stamp: str) -> ExtractedDoc | None:
-    entry = _cache.get(file_id)
+def normalize_prefetched_meta(item: Any) -> dict[str, Any] | None:
+    """Turn a knowledge file-list item / metadata response into a metadata-shaped dict."""
+    if not isinstance(item, dict):
+        return None
+    m = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    name = item.get("filename") or m.get("name")
+    file_hash = m.get("file_hash") or item.get("hash") or item.get("file_hash")
+    updated_at = item.get("updated_at") if item.get("updated_at") is not None else m.get("updated_at")
+    norm_meta = dict(m)
+    if name:
+        norm_meta["name"] = name
+    if file_hash:
+        norm_meta["file_hash"] = file_hash
+    if updated_at is not None:
+        norm_meta["updated_at"] = updated_at
+    out: dict[str, Any] = {
+        "id": item.get("id") or item.get("file_id"),
+        "filename": name,
+        "hash": item.get("hash") or file_hash,
+        "updated_at": updated_at,
+        "meta": norm_meta,
+    }
+    for key in ("knowledge_id", "collection_name"):
+        if item.get(key):
+            out[key] = item[key]
+        if m.get(key):
+            norm_meta[key] = m[key]
+    return out
+
+
+def prefetched_meta_is_trusted(meta: dict[str, Any] | None) -> bool:
+    """A listing snapshot is trusted for stamping when it carries a change signal."""
+    if not isinstance(meta, dict):
+        return False
+    m = meta.get("meta") if isinstance(meta.get("meta"), dict) else {}
+    return bool(
+        meta.get("updated_at") not in (None, "")
+        or meta.get("hash")
+        or m.get("file_hash")
+    )
+
+
+def cache_get(
+    file_id: str, stamp: str, *, knowledge_id: str | None = None
+) -> ExtractedDoc | None:
+    key = (knowledge_id or "", file_id)
+    entry = _cache.get(key)
     if not entry:
         return None
     ts, old_stamp, doc = entry
     if old_stamp == stamp and (time.monotonic() - ts) < _CACHE_TTL_SECONDS:
-        _cache.move_to_end(file_id)
+        _cache.move_to_end(key)
         return doc
     return None
 
 
-def cache_put(file_id: str, stamp: str, doc: ExtractedDoc) -> None:
-    _cache[file_id] = (time.monotonic(), stamp, doc)
-    _cache.move_to_end(file_id)
+def cache_put(
+    file_id: str, stamp: str, doc: ExtractedDoc, *, knowledge_id: str | None = None
+) -> None:
+    key = (knowledge_id or "", file_id)
+    _cache[key] = (time.monotonic(), stamp, doc)
+    _cache.move_to_end(key)
     total = sum(len(v[2].text) for v in _cache.values())
     while (_len := len(_cache)) > _CACHE_MAX_ENTRIES or (
         total > _CACHE_MAX_CHARS and _len > 1
@@ -420,24 +473,91 @@ async def extract_document(
     filename: str | None = None,
     size: int | None = None,
     knowledge_id: str | None = None,
+    file_meta: dict[str, Any] | None = None,
 ) -> ExtractedDoc:
-    """Fetch a file server-side and return its extracted text (cached)."""
-    # Fast path: cached entry keyed by file id + light stamp (filename/size).
+    """Fetch a file server-side and return its extracted text (cached).
+
+    ``file_meta`` may be a prefetched metadata response or a knowledge file-list
+    item. When it carries a change signal (updated_at / hash / meta.file_hash) the
+    extra per-file ``GET /api/v1/files/{id}`` is skipped and the cache is keyed by
+    that stamp. Weak listings (no change signal) are never cached across calls;
+    Markdown still skips the metadata request and reads the authoritative document
+    endpoint directly.
+    """
+    from .documents import (
+        DocumentEndpointUnavailable,
+        get_document,
+        knowledge_id_from_meta,
+    )
+
+    prefetched = normalize_prefetched_meta(file_meta)
     light_stamp = f"{filename}|{size}" if filename is not None and size is not None else None
-    if light_stamp:
-        cached = cache_get(file_id, light_stamp)
+    lightweight_direct = False
+    stamp: str | None
+
+    if prefetched is not None:
+        pf_name = _filename_of(prefetched, filename)
+        pf_ctype = _content_type_of(prefetched)
+        pf_ext = _ext_of(pf_name)
+        pf_kid = knowledge_id or knowledge_id_from_meta(prefetched)
+        trusted = prefetched_meta_is_trusted(prefetched)
+        if not trusted:
+            # Known binary files can be rejected without any per-file backend call.
+            if pf_ext not in STRUCTURED_EXTS and (
+                pf_ext in BINARY_EXTS
+                or (
+                    pf_ctype
+                    and not _is_text_content_type(pf_ctype)
+                    and pf_ext not in TEXT_EXTS
+                    and pf_ext not in ("", ".md")
+                )
+            ):
+                raise _binary_error(pf_name, pf_ctype)
+            if pf_ext in (".md", ".markdown", ".txt") and pf_kid:
+                # Authoritative document GET is enough; do not cache under a weak stamp.
+                meta = prefetched
+                name = pf_name
+                ctype = pf_ctype
+                resolved_kid = pf_kid
+                stamp = None
+                lightweight_direct = True
+            else:
+                meta = await _file_meta(client, file_id)
+                name = _filename_of(meta, filename) or pf_name
+                ctype = _content_type_of(meta) or pf_ctype
+                resolved_kid = knowledge_id or knowledge_id_from_meta(meta) or pf_kid
+                stamp = _cache_stamp(meta, None)
+                if stamp == "|||":
+                    stamp = light_stamp or "?"
+        else:
+            meta = prefetched
+            name = pf_name
+            ctype = pf_ctype
+            resolved_kid = pf_kid
+            stamp = _cache_stamp(meta, None)
+            if stamp == "|||":
+                stamp = light_stamp or "?"
+    else:
+        meta = await _file_meta(client, file_id)
+        name = _filename_of(meta, filename)
+        ctype = _content_type_of(meta)
+        resolved_kid = knowledge_id or knowledge_id_from_meta(meta)
+        stamp = _cache_stamp(meta, None)
+        if stamp == "|||":
+            stamp = light_stamp or "?"
+
+    # Never serve stale text after a failed authorization lookup. Scope the
+    # cache to the backend identity even in multi-client processes.
+    if not meta or not prefetched_meta_is_trusted(meta):
+        stamp = None
+    if stamp is not None:
+        identity = f"{getattr(client, 'base_url', '')}:{getattr(client, 'token', id(client))}"
+        stamp = hashlib.sha256(identity.encode()).hexdigest() + ':' + stamp
+    scope_kid = resolved_kid or ""
+    if stamp is not None:
+        cached = cache_get(file_id, stamp, knowledge_id=scope_kid)
         if cached:
             return cached
-
-    meta = await _file_meta(client, file_id)
-    name = _filename_of(meta, filename)
-    ctype = _content_type_of(meta)
-    stamp = _cache_stamp(meta, None)
-    if stamp == "|||":
-        stamp = light_stamp or "?"
-    cached = cache_get(file_id, stamp)
-    if cached:
-        return cached
 
     ext = _ext_of(name)
     doc: ExtractedDoc | None = None
@@ -451,8 +571,15 @@ async def extract_document(
             text, spans = extract_docx(raw)
             doc = ExtractedDoc(file_id, name, "docx", text, spans, "server docx parser", ctype)
         else:
-            text, spans = extract_pdf(raw)
-            doc = ExtractedDoc(file_id, name, "pdf", text, spans, "server pypdf parser", ctype)
+            from .ocr_sidecar import recognized_pages
+            pages = await asyncio.to_thread(recognized_pages, raw)
+            if pages is None:
+                text, spans = await asyncio.to_thread(extract_pdf, raw)
+                source = "server pypdf parser"
+            else:
+                text, spans = _join_blocks("pdf", "page", list(enumerate(pages, 1)))
+                source = "offline OCR (verify against original PDF)"
+            doc = ExtractedDoc(file_id, name, "pdf", text, spans, source, ctype)
     elif ext in BINARY_EXTS or (
         ctype and not _is_text_content_type(ctype) and ext not in TEXT_EXTS and ext not in ("", ".md")
     ):
@@ -460,13 +587,6 @@ async def extract_document(
     else:
         # Knowledge-base Markdown: prefer the authoritative document endpoint
         # (original bytes + opaque optimistic version) over the derived index text.
-        from .documents import (
-            DocumentEndpointUnavailable,
-            get_document,
-            knowledge_id_from_meta,
-        )
-
-        resolved_kid = knowledge_id or knowledge_id_from_meta(meta)
         if resolved_kid and ext in (".md", ".markdown", ".txt"):
             try:
                 payload = await get_document(client, resolved_kid, file_id)
@@ -478,7 +598,7 @@ async def extract_document(
                 raise
             if payload is not None:
                 text = payload.get("content") if isinstance(payload.get("content"), str) else ""
-                return ExtractedDoc(
+                doc = ExtractedDoc(
                     file_id,
                     payload.get("filename") or name,
                     "markdown" if ext in (".md", ".markdown") else "text",
@@ -492,30 +612,30 @@ async def extract_document(
                     index_state=payload.get("index_state"),
                 )
         # Plain text-ish: prefer open-webui's extracted content, fall back to raw bytes.
-        content = await _fetch_data_content(client, file_id)
-        if content is not None and (
-            ext in TEXT_EXTS
-            or _is_text_content_type(ctype)
-            or not looks_binary(content.encode("utf-8", "ignore"))
-        ):
-            doc = ExtractedDoc(
-                file_id, name,
-                "markdown" if ext in (".md", ".markdown") else "text",
-                content, [], "open-webui /data/content", ctype,
-            )
         if doc is None:
-            raw = await _fetch_raw(client, file_id)
-            if looks_binary(raw):
-                raise _binary_error(name, ctype)
-            doc = ExtractedDoc(
-                file_id, name,
-                "markdown" if ext in (".md", ".markdown") else "text",
-                raw.decode("utf-8", errors="replace"), [], "raw file download", ctype,
-            )
+            content = await _fetch_data_content(client, file_id)
+            if content is not None and (
+                ext in TEXT_EXTS
+                or _is_text_content_type(ctype)
+                or not looks_binary(content.encode("utf-8", "ignore"))
+            ):
+                doc = ExtractedDoc(
+                    file_id, name,
+                    "markdown" if ext in (".md", ".markdown") else "text",
+                    content, [], "open-webui /data/content", ctype,
+                )
+            if doc is None:
+                raw = await _fetch_raw(client, file_id)
+                if looks_binary(raw):
+                    raise _binary_error(name, ctype)
+                doc = ExtractedDoc(
+                    file_id, name,
+                    "markdown" if ext in (".md", ".markdown") else "text",
+                    raw.decode("utf-8", errors="replace"), [], "raw file download", ctype,
+                )
 
-    if not doc.text:
-        doc = ExtractedDoc(doc.file_id, doc.filename, doc.kind, "", doc.pages, doc.source, doc.content_type)
-    cache_put(file_id, stamp, doc)
+    if not lightweight_direct and stamp is not None:
+        cache_put(file_id, stamp, doc, knowledge_id=scope_kid)
     return doc
 
 
@@ -550,6 +670,52 @@ def line_spans(text: str) -> list[tuple[int, int, str]]:
 
 
 _LINE_RE = re.compile(r"[^\n]*")
+
+
+def scan_line_matches(
+    text: str,
+    regex: re.Pattern[str],
+    *,
+    collect_from: int = 0,
+    collect_limit: int = 500,
+    context_lines: int = 1,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Return (exact total matching lines, selected match records).
+
+    Scans the whole text once so total counts stay exact for pagination, but only
+    builds context/record dicts for matches inside the requested global window.
+    """
+    lines = text.split("\n")
+    total = 0
+    out: list[dict[str, Any]] = []
+    collect_from = max(0, int(collect_from))
+    collect_limit = max(0, int(collect_limit))
+    context_lines = max(0, int(context_lines))
+    pos = 0
+    for i, line in enumerate(lines):
+        if not line:
+            pos += len(line) + 1
+            continue
+        m = regex.search(line)
+        if m:
+            rank = total
+            total += 1
+            if collect_limit and collect_from <= rank < collect_from + collect_limit:
+                stripped = line.strip()
+                ctx_before = "\n".join(lines[max(0, i - context_lines):i]) if context_lines > 0 else ""
+                ctx_after = "\n".join(lines[i + 1:i + 1 + context_lines]) if context_lines > 0 else ""
+                out.append(
+                    {
+                        "line_number": i + 1,
+                        "char_offset": pos,
+                        "match_offset": pos + m.start(),
+                        "match": m.group(0),
+                        "line": stripped,
+                        "context": "\n".join(x for x in (ctx_before, stripped, ctx_after) if x),
+                    }
+                )
+        pos += len(line) + 1
+    return total, out
 
 
 def find_line_matches(
