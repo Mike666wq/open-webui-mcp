@@ -116,6 +116,22 @@ class EditStore:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (file_id, request_id)
                 );
+                CREATE TABLE IF NOT EXISTS document_operations (
+                    file_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    knowledge_id TEXT,
+                    op TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    base_version TEXT,
+                    target_version TEXT,
+                    target_content BLOB NOT NULL,
+                    filename TEXT,
+                    summary TEXT,
+                    result_json TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (file_id, request_id)
+                );
                 CREATE INDEX IF NOT EXISTS idx_versions_file ON versions(file_id, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_events_file ON events(file_id, id DESC);
                 """
@@ -328,5 +344,134 @@ class EditStore:
         with self._lock, self._connect() as conn:
             conn.execute(
                 "UPDATE operations SET status='failed', updated_at=? WHERE file_id=? AND request_id=?",
+                (time.time(), file_id, request_id),
+            )
+
+    # -------------------------------------------- document API operations (opaque versions)
+
+    @staticmethod
+    def _document_operation_row(row: sqlite3.Row, *, with_content: bool = False) -> dict[str, Any]:
+        out = {
+            "file_id": row["file_id"],
+            "request_id": row["request_id"],
+            "knowledge_id": row["knowledge_id"],
+            "op": row["op"],
+            "status": row["status"],
+            "base_version": row["base_version"],
+            "target_version": row["target_version"],
+            "filename": row["filename"],
+            "summary": row["summary"],
+            "result_json": row["result_json"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if with_content:
+            out["target_content"] = _decompress(row["target_content"])
+        return out
+
+    def get_document_operation(
+        self, file_id: str, request_id: str, *, with_content: bool = False
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM document_operations WHERE file_id = ? AND request_id = ?",
+                (file_id, request_id),
+            ).fetchone()
+            if not row:
+                return None
+            return self._document_operation_row(row, with_content=with_content)
+
+    def begin_document_operation(
+        self,
+        file_id: str,
+        request_id: str,
+        *,
+        knowledge_id: str | None,
+        op: str,
+        base_version: str | None,
+        target_version: str | None,
+        target_content: str,
+        filename: str | None,
+        summary: str | None = None,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO document_operations(file_id, request_id, knowledge_id, op, status, "
+                "base_version, target_version, target_content, filename, summary, result_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, NULL, ?, ?) "
+                "ON CONFLICT(file_id, request_id) DO UPDATE SET knowledge_id=excluded.knowledge_id, "
+                "op=excluded.op, status='pending', base_version=excluded.base_version, "
+                "target_version=excluded.target_version, target_content=excluded.target_content, "
+                "filename=excluded.filename, summary=excluded.summary, result_json=NULL, "
+                "updated_at=excluded.updated_at",
+                (
+                    file_id,
+                    request_id,
+                    knowledge_id,
+                    op,
+                    base_version,
+                    target_version,
+                    _compress(target_content),
+                    filename,
+                    summary,
+                    now,
+                    now,
+                ),
+            )
+
+    def complete_document_operation(
+        self,
+        file_id: str,
+        request_id: str,
+        *,
+        knowledge_id: str | None,
+        op: str,
+        base_version: str | None,
+        target_version: str,
+        target_content: str,
+        filename: str | None,
+        summary: str | None,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        now = time.time()
+        result = {
+            **result,
+            "file_id": file_id,
+            "filename": filename,
+            "operation": op,
+            "old_version": base_version,
+            "new_version": target_version,
+            "version": target_version,
+            "size": len(target_content),
+            "request_id": request_id,
+        }
+        result_json = json.dumps(result, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE document_operations SET knowledge_id=?, op=?, status='completed', "
+                "base_version=?, target_version=?, target_content=?, filename=?, summary=?, "
+                "result_json=?, updated_at=? WHERE file_id=? AND request_id=?",
+                (
+                    knowledge_id,
+                    op,
+                    base_version,
+                    target_version,
+                    _compress(target_content),
+                    filename,
+                    summary,
+                    result_json,
+                    now,
+                    file_id,
+                    request_id,
+                ),
+            )
+        return result
+
+    def mark_document_operation_failed(self, file_id: str, request_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE document_operations SET status='failed', updated_at=? "
+                "WHERE file_id=? AND request_id=?",
                 (time.time(), file_id, request_id),
             )

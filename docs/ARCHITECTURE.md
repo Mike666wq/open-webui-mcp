@@ -40,7 +40,7 @@
 | `openwebui_mcp/tools/__init__.py` | `register_all(mcp, client, settings)` 按组注册。 |
 | `openwebui_mcp/tools/common.py` | `redact_secrets()`：键名按非字母数字切词后含 `key`/`token`/`secret`/`password`/`passwd`/`credential(s)`/`authorization` 的标量值替换为 `***`（递归 dict/list）；`trim_text()` 截断并返回 `truncated`。 |
 | `openwebui_mcp/state.py` | `EditStore`：持久化编辑历史 SQLite（`file_edits.sqlite3`：版本快照 zlib 压缩、事件、幂等操作记录）；`content_version()`/`normalize_version()` 以内容 SHA-256 前 16 位作为 `sha256:...` 版本。默认 state 目录 `$OPENWEBUI_MCP_STATE_DIR` 或 `~/.local/state/open-webui-mcp`，systemd 上由 systemd `StateDirectory=open-webui-mcp` 提供 `/var/lib/open-webui-mcp`（0700）。 |
-| `openwebui_mcp/tools/editing.py` | 在线原地编辑（8 个工具）：`edit_knowledge_file`、`insert_knowledge_content`、`replace_knowledge_file`、`restore_knowledge_file`、`batch_edit_knowledge_files`、`diff_knowledge_file`、`list_knowledge_file_versions`、`get_knowledge_file_version`。读取走实时 `/data/content`（不经缓存），写前用 `expected_version` 校验、按文件 asyncio 锁串行、`request_id` 幂等；写后失效 `filetext` 缓存、校验内容并汇总 `index_status`。 |
+| `openwebui_mcp/tools/editing.py` | 在线原地编辑（8 个工具）：`edit_knowledge_file`、`insert_knowledge_content`、`replace_knowledge_file`、`restore_knowledge_file`、`batch_edit_knowledge_files`、`diff_knowledge_file`、`list_knowledge_file_versions`、`get_knowledge_file_version`。优先走统一文档 API（权威原文 + 不透明 `version`，旧后端回退实时 `/data/content`），写前用 `expected_version` 校验、按文件 asyncio 锁串行、`request_id` 幂等；写后失效 `filetext` 缓存、校验内容并汇总 `index_status`。 |
 | `openwebui_mcp/filetext.py` | 服务端文本抽取 + 短时缓存（10 分钟、按 file id 存最新版本）：pptx 用 `zipfile`+XML 按幻灯片抽 `<a:t>`；docx 解析 `word/document.xml`；pdf 用 `pypdf` 按页抽文本（无文字层报错）；纯文本走 `/data/content` 并回退原文；不支持的二进制抛 `binary file not readable`。另有 `invalidate_cache()` / `content_version()` 与 `chunk_spans()` / `find_line_matches()` 供编辑失效、版本与分段/grep。 |
 | `openwebui_mcp/tools/knowledge_read.py` | 知识库阅读工具（3 个）：`read_knowledge_file_chunks`、`grep_knowledge`、`read_knowledge_files`；解析目录范围（递归子目录）、并发（4）抽取、游标翻页。 |
 
@@ -88,10 +88,11 @@
 | 工具 | HTTP 调用 / 数据 |
 | --- | --- |
 | `read_file_content` / `read_knowledge_file_chunks` / `grep_knowledge` / `read_knowledge_files`（版本字段） | 在原有读取结果上加 `version`（`filetext.content_version()`，正文 SHA-256 前 16 位）；文本文件 `editable=true` |
-| 写前读取与校验 | `GET /api/v1/files/{id}` 元数据（限制为文本 / Markdown，拒绝二进制 / 结构化文档）+ `GET /api/v1/files/{id}/data/content` 实时正文（不经 `filetext` 缓存）；`expected_version` 对比当前内容哈希 |
-| `edit_knowledge_file` / `insert_knowledge_content` / `replace_knowledge_file` / `restore_knowledge_file` / `batch_edit_knowledge_files` | 在服务端计算新全文 → 写 `state.py` pending 操作与旧版本基线快照 → `POST /api/v1/files/{id}/data/content/update` `{content}`（原地更新并重索引，timeout 180s）→ 校验实时 `/data/content` 等于目标内容 → `invalidate_cache(file_id)` → `GET /api/v1/files/{id}` 汇总 `index_status` → 持久化新版本/事件/结果。失败或超时按实时内容判断是否已生效；同 `request_id` 重放已存结果 |
+| 写前读取与校验 | 优先 `GET /api/v1/knowledge/{knowledge_id}/documents/{file_id}`（权威原文、不透明 `version`、`attachments`、`index_state`）；无该路由时回退 `GET /api/v1/files/{id}` 元数据 + `GET /api/v1/files/{id}/data/content` 实时正文 |
+| `edit_knowledge_file` / `insert_knowledge_content` / `replace_knowledge_file` / `restore_knowledge_file` / `batch_edit_knowledge_files` | 文档模式：服务端计算新全文 → `state.py` document_operations pending → `PUT /api/v1/knowledge/{kid}/documents/{fid}` `{content, expected_version, request_id}`（409 = version conflict，timeout 180s）→ 校验/失效缓存 → 持久化结果；旧模式回退 `/data/content/update` 与本地快照 |
 | `diff_knowledge_file` | 实时读取（或 `state.py` 中的历史版本快照）+ 提议内容 / 精确替换 / 历史版本，用 `difflib.unified_diff` 生成可分页差异，不写 open-webui |
-| `list_knowledge_file_versions` / `get_knowledge_file_version` | 实时元数据/当前版本 + `state.py` 版本表（当前版本合成置顶；历史内容分页读取） |
+| `list_knowledge_file_versions` / `get_knowledge_file_version` | 文档模式用 `GET .../documents/{fid}/versions` 与 `/versions/{version}`；旧模式实时元数据/当前版本 + `state.py` 版本表 |
+| `documents.py` 新工具 | `GET/PUT documents/{fid}`（PUT 必带 `request_id`，不传自动生成）、`GET .../versions`（恢复=GET 历史正文后 PUT 文档，无 PUT versions）、`GET documents/health`（limit 1..500）、`POST .../import/file`（kind=image，import v2）；图片引用修复只读附件状态与知识库文件元数据，不下载外链；返回体分页/截断，原生 Pydantic outputSchema（`schemas.py`） |
 
 后端最小补丁（`deploy/backend-patches/files_content_sync.patch`）：在 open-webui `POST /api/v1/files/{id}/data/content/update` 中，索引文本更新后，若文件为文本 / Markdown 且有原文 path，则原子改写存储中的原文件字节并更新 `meta.size` / `meta.file_hash`（随后才传播到知识库向量集合，使元数据 hash 一致）；非文本文件保持原逻辑。这样原文下载 `/api/v1/files/{id}/content`、展示、关键词、向量索引一致。生产上以只读 bind mount 覆盖该路由文件，不改数据卷；详见 DEPLOYMENT。
 

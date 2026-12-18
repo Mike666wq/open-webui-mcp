@@ -1,4 +1,4 @@
-# 工具参考（57 个）
+# 工具参考（65 个）
 
 所有工具通过 MCP `tools/call` 调用，返回单个 JSON 对象（FastMCP 会包成 `content[0].text`，同时在
 `structuredContent` 给出同一对象）。经 hub 调用时工具名带前缀 `openwebui__`（如 `openwebui__search_knowledge`）；
@@ -771,6 +771,35 @@ embedding / ASR 按需服务的状态（运行地址、加载状态、空闲倒�
 - `totals`：`{knowledge_bases, knowledge_files, notes, recordings}`
 - `errors`：某段落失败时记录错误（其他段照常返回；全部正常时省略）
 - `generated_at`：服务器时间戳（秒）
+
+---
+
+## 统一文档 / 附件 / 版本 / 健康检查（8）
+
+这组工具统一使用 open-webui 后端文档 API（权威原文 + 不透明乐观版本 + 附件状态 + 健康检查），
+返回均使用原生 Pydantic schema 并有大小/分页上限；详见 [UNIFIED-DOCUMENTS.md](UNIFIED-DOCUMENTS.md)。
+
+| 工具 | 作用 |
+| --- | --- |
+| `get_knowledge_document` | 读文档权威原文（分页）、`version`、`attachments`、`index_state` |
+| `get_document_attachments` | 分页查询图片附件 `{ref,file_id,alt,status}` |
+| `list_document_versions` | 查询版本历史 `{items:[{version,created_at}]}` |
+| `get_document_version` | 读历史版本正文（同文档结构） |
+| `restore_document_version` | 读取历史正文后 PUT 文档恢复（`content` / `expected_version` / 必填 `request_id`） |
+| `check_documents_health` | 文档健康检查（分页 issues） |
+| `upload_and_insert_image` | import v2 上传图片并在文档插入 `![alt](/api/v1/files/{id}/content)` |
+| `repair_document_references` | 修复缺失/歧义/未规范化图片引用，跳过外链不下载 |
+
+### `edit_knowledge_file` 等现有工具的新增可选参数
+
+`edit_knowledge_file` / `insert_knowledge_content` / `replace_knowledge_file` /
+`restore_knowledge_file` / `list_knowledge_file_versions` / `get_knowledge_file_version` /
+`diff_knowledge_file` 新增可选 `knowledge_id`；`batch_edit_knowledge_files` 新增顶层 `knowledge_id`
+（也可在每项里给）。给出或能从文件元数据解析出知识库 id 时，Markdown 读写与版本直接走后端文档 API，
+`version` 为后端不透明字符串；只有后端确实没有文档路由（405/501 或 404 detail `"Not Found"`）时
+才自动回退旧工具行为，403 和无权限/未挂载资源的应用级 404 直接透传错误不回退。
+`edit_knowledge_file` / `restore_knowledge_file` / `replace_knowledge_file` / `insert_knowledge_content`
+在文档模式下仍保持 `request_id` 幂等与 409 `version conflict` 语义。
 
 ---
 

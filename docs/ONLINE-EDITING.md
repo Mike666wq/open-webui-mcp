@@ -1,4 +1,10 @@
-# 在线原地编辑（Open WebUI 知识库，2026-12-16）
+# 在线原地编辑（Open WebUI 知识库，2026-12-16；2026-12-18 统一文档 API）
+
+> 2026-12-18 起：当知识库后端提供统一文档 API（`/api/v1/knowledge/{id}/documents/{file_id}`）时，
+> Markdown 读取/编辑/版本工具优先走后端权威原文与**不透明乐观版本** `version`，用文档 PUT 写入
+> （带 `expected_version` / `request_id`，409 冲突），不再用旧索引 `/data/content/update` 覆盖原件；
+> 旧后端确实缺少文档路由（405/501 或 404 detail `"Not Found"`）时自动回退本文下面的旧流程；
+> 403 与新后端的应用级 404（无权限/未挂载/已屏蔽资源）直接报错不回退。新工具与契约见 [UNIFIED-DOCUMENTS.md](UNIFIED-DOCUMENTS.md)。
 
 目标：普通 agent **只要 MCP URL + Bearer token**，就能在知识库里完成
 「分页读 → 定位 → 预览差异 → 局部改 / 插入 → 核验 → 恢复」，全程不需要本机命令、本地文件、

@@ -51,6 +51,10 @@ def register(mcp, client) -> None:
         max_chars: Annotated[
             int | None, Field(description="Legacy alias for limit (used only when limit is omitted).")
         ] = None,
+        knowledge_id: Annotated[
+            str | None,
+            Field(description="Optional knowledge base id. When present (or inferable from file metadata), Markdown is read from the authoritative document API (original text + opaque version)."),
+        ] = None,
     ) -> dict[str, Any]:
         """Read a file's text content with offset/limit (cursor) pagination — list files /
         read file / read knowledge file content.
@@ -70,12 +74,12 @@ def register(mcp, client) -> None:
         if limit is None:
             limit = int(max_chars) if max_chars is not None else DEFAULT_READ_LIMIT
         limit = max(1, min(int(limit), MAX_READ_LIMIT))
-        doc = await extract_document(client, file_id)
+        doc = await extract_document(client, file_id, knowledge_id=knowledge_id)
         total = doc.total_length
         content = doc.text[offset:offset + limit]
         end = offset + len(content)
         has_more = end < total
-        return {
+        out = {
             "file_id": file_id,
             "filename": doc.filename,
             "kind": doc.kind,
@@ -92,6 +96,17 @@ def register(mcp, client) -> None:
             "page": doc.page_at(offset) if offset < total else None,
             "content_url": client.ui_url(f"/api/v1/files/{file_id}/content"),
         }
+        if doc.knowledge_id:
+            out["knowledge_id"] = doc.knowledge_id
+        if doc.attachments is not None:
+            from ..documents import sanitize_attachments
+
+            atts, att_truncated, _ = sanitize_attachments(doc.attachments)
+            out["attachments"] = atts
+            out["attachments_truncated"] = att_truncated
+        if doc.index_state is not None:
+            out["index_state"] = doc.index_state
+        return out
 
     @mcp.tool()
     async def rename_file(

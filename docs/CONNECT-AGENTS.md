@@ -1,6 +1,6 @@
 # 接你的 agent：一页纸
 
-open-webui-mcp 是一个 **Streamable HTTP MCP** 端点，**57 个工具**，无状态、无 OAuth、无会话。
+open-webui-mcp 是一个 **Streamable HTTP MCP** 端点，**65 个工具**，无状态、无 OAuth、无会话。
 任何支持 Streamable HTTP（自定义 header + 环境变量）的 MCP 客户端都能接；接上即可直接操作
 open-webui 的知识库 / 目录 / 文件 / 检索 / **在线编辑** / 笔记 / 转写 / 模型与服务，**不需要在 agent 本机落盘任何文件**
 （所有上传 / 音频都是 JSON-RPC 里内联的 base64，schema 里没有 `path` 参数；编辑直接在服务端原地改现有文件）。
@@ -115,7 +115,7 @@ tool_timeout_sec = 300                          # 默认 60 不够 transcribe �
 
 - URL：`http://192.168.31.60:3425/mcp/magpie/hub`，`Authorization: Bearer <magpie gateway key>`
 - 工具名带前缀：`openwebui__list_knowledge_bases`、`openwebui__read_file_content` …（2026-12-16 实测 hub 已暴露
-  `openwebui__*` 57 个工具，含 8 个在线编辑工具）
+  `openwebui__*` 65 个工具，含 8 个在线编辑工具与 8 个统一文档工具）
 - 已经在 hub 里的 agent 不用再配任何东西。其他 agent 也可以把 hub 当成一个普通 Streamable HTTP MCP 接入（同上客户端写法）。
 
 ## 6) 通用 JSON-RPC（任何语言，curl 最小例子）
@@ -132,7 +132,7 @@ curl -sS "$URL" -H "$AUTH" -H "$JSON" -H "$ACC" -d '{
   "params":{"protocolVersion":"2025-06-18","capabilities":{},
             "clientInfo":{"name":"curl","version":"0"}}}'
 
-# 2) tools/list（57 个工具，每个都带 description 和参数 description）
+# 2) tools/list（65 个工具，每个都带 description 和参数 description）
 curl -sS "$URL" -H "$AUTH" -H "$JSON" -H "$ACC" -d '{
   "jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 

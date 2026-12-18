@@ -270,6 +270,14 @@ def test_server_auth_and_tools_list():
             "restore_knowledge_file",
             "list_knowledge_file_versions",
             "get_knowledge_file_version",
+            "get_knowledge_document",
+            "get_document_attachments",
+            "list_document_versions",
+            "get_document_version",
+            "restore_document_version",
+            "check_documents_health",
+            "upload_and_insert_image",
+            "repair_document_references",
         }
         assert names == expected
         # every tool carries a description, and no public schema asks for a local filesystem path
@@ -281,6 +289,19 @@ def test_server_auth_and_tools_list():
             for pname, schema in props.items():
                 assert schema.get("description"), (t["name"], pname)
         by_name = {t["name"]: t for t in listed}
+        new_document_tools = {
+            "get_knowledge_document",
+            "get_document_attachments",
+            "list_document_versions",
+            "get_document_version",
+            "restore_document_version",
+            "check_documents_health",
+            "upload_and_insert_image",
+            "repair_document_references",
+        }
+        for name in new_document_tools:
+            schema = by_name[name].get("outputSchema") or {}
+            assert schema.get("type") == "object" and schema.get("properties"), name
         for name in ("upload_file_to_knowledge", "transcribe", "upload_file"):
             props = by_name[name]["inputSchema"]["properties"]
             assert "content_base64" in props and props["content_base64"].get("description")
