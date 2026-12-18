@@ -96,6 +96,13 @@ class ExtractedDoc:
             for s in self.pages
         ]
 
+    @property
+    def public_source(self) -> str | None:
+        """Safe provenance label for structured formats (no paths/private data)."""
+        if self.kind not in {"pdf", "pptx", "docx"}:
+            return None
+        return "ocr" if "ocr" in (self.source or "").lower() else "native"
+
 
 # --------------------------------------------------------------------------- cache
 
@@ -243,7 +250,15 @@ def _join_blocks(kind: str, label: str, blocks: list[tuple[int, str]]) -> tuple[
         parts.append(block)
         pos += len(block)
         spans.append(PageSpan(page=number, start=start, end=pos, chars=len(body)))
-    return "".join(parts).rstrip() + ("\n" if parts else ""), spans
+    if not parts:
+        return "", spans
+    text = "".join(parts).rstrip() + "\n"
+    if spans:
+        # The final trailing "\n\n" is normalized to a single "\n"; clamp the
+        # last span end to the actual text length (no text/version/page changes).
+        last = spans[-1]
+        spans[-1] = PageSpan(page=last.page, start=last.start, end=len(text), chars=last.chars)
+    return text, spans
 
 
 def _pptx_slide_order(zf: zipfile.ZipFile, names: set[str]) -> list[str]:

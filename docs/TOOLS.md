@@ -302,9 +302,11 @@
 | `chunk_size` | int | `1000` | 每块字符数（200–4000） |
 | `overlap` | int | `100` | 相邻块重叠字符数（< chunk_size） |
 
-返回：`{file_id, filename, kind, total_length, chunk_size, overlap, total_chunks, offset_chunk, count,
-has_more, next_offset_chunk, pages, chunks: [{index, char_start, char_end, page, text}]}`。
-`pages` 是 pptx 幻灯片 / pdf 页的字符范围（`{page, start, end, chars}`），`page` 为 chunk 起始所在页。
+返回：`{file_id, filename, kind, version, editable, total_length, chunk_size, overlap, total_chunks,
+offset_chunk, count, has_more, next_offset_chunk, pages, chunks: [{index, char_start, char_end, page, text}], source?}`。
+`pages` 是 pptx 幻灯片 / pdf 页的字符范围（`{page, start, end, chars}`），最后一页 `end == total_length`；
+`page` 为 chunk 起始所在页。`pdf` / `pptx` / `docx` 额外返回 `source` 安全标识：`"ocr"`（离线 OCR 抽取的 PDF）
+或 `"native"`（原生解析器），不含本地路径或私有数据。
 
 ### `grep_knowledge`
 服务端关键词 / 正则 grep 知识库文件（不下载整个文件），返回命中的文件、行号、位置与上下文。
@@ -387,11 +389,13 @@ content, offset, length, total_length, has_more, next_offset}]}`。
 | `limit` | int? | `20000` | 本次返回字符数（1–200000） |
 | `max_chars` | int? | `null` | 兼容旧参数；`limit` 未给时作为 `limit` |
 
-返回：`{file_id, filename, kind, content, offset, length, total_length, has_more, next_offset, truncated,
-pages, page, content_url}`。
+返回：`{file_id, filename, kind, version, editable, content, offset, length, total_length, has_more, next_offset,
+truncated, pages, page, content_url, source?}`。
 
 - `kind`：`markdown` / `text` / `pptx` / `docx` / `pdf`；`pptx` 正文按 `--- slide N ---` 分段，
-  `pdf` 按 `--- page N ---` 分段，`pages[]` 给出每页 `{page, start, end, chars}` 字符范围。
+  `pdf` 按 `--- page N ---` 分段，`pages[]` 给出每页 `{page, start, end, chars}` 字符范围（最后一页 `end == total_length`）。
+- `pdf` / `pptx` / `docx` 额外返回 `source`：`"ocr"`（离线 OCR 抽取的 PDF）或 `"native"`（原生解析器），
+  仅安全标签，不暴露本地路径或任何私有数据。
 - `pptx` 用 `zipfile` + XML 解析每页 `<a:t>` 文本（不依赖重库）；`docx` 解析 `word/document.xml`；
   `pdf` 用 `pypdf` 抽文本（扫描件无文字层时报错 `pdf has no extractable text`）。
 - 纯文本优先走 open-webui `/data/content`，失败回退下载原文按 UTF-8 解码。

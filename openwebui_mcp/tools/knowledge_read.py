@@ -313,6 +313,8 @@ def register(mcp, client) -> None:
         chunks here are a fixed-size segmentation of the extracted text. Returns `version`
         for the content (use it as expected_version when editing a text/Markdown file
         online with edit_knowledge_file / insert_knowledge_content / replace_knowledge_file).
+        For pdf / pptx / docx, `source` is "ocr" (OCR-extracted PDF) or "native"
+        (native parser extraction); it never exposes local paths or private data.
         """
         offset_chunk = max(0, int(offset_chunk))
         limit_chunk = max(1, min(int(limit_chunk), 50))
@@ -333,7 +335,7 @@ def register(mcp, client) -> None:
         ]
         next_offset = offset_chunk + len(selected)
         has_more = next_offset < len(spans)
-        return {
+        out: dict[str, Any] = {
             "file_id": file_id,
             "filename": doc.filename,
             "kind": doc.kind,
@@ -350,6 +352,9 @@ def register(mcp, client) -> None:
             "pages": doc.page_spans_json(),
             "chunks": items,
         }
+        if doc.public_source is not None:
+            out["source"] = doc.public_source
+        return out
 
     @mcp.tool()
     async def grep_knowledge(
