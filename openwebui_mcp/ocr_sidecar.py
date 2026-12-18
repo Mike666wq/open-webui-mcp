@@ -43,7 +43,7 @@ def recognized_pages(raw: bytes) -> list[str] | None:
             native_lines = native.splitlines()
             for n, line in enumerate(native_lines + page.splitlines()):
                 compact = ''.join(line.split()).lower()
-                if (not compact or compact in {'软考达人', 'kaodaren.com'} or
+                if (not compact or compact in {'软考达人', '【软考达人】', 'kaodaren.com', 'uankaodaren.com'} or
                         any(s in compact for s in ('手机端题库', 'pc端题库', 'ruankaodaren.com',
                                                    '软考专业备考平台', '网络工程师交流群'))):
                     continue

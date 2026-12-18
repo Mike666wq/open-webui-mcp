@@ -41,6 +41,13 @@ def test_pdf_page_access_controls_ocr(sample, locked):
     assert recognized_pages(raw) == (None if locked else data['pages'])
 
 
+def test_standalone_scan_watermarks_only(sample):
+    raw, path, data = sample
+    data['pages'][0] = '【软考达人】\nuankaodaren.com\n资料来自【软考达人】\n数据包'
+    path.write_text(json.dumps(data))
+    assert recognized_pages(raw) == ['资料来自【软考达人】\n数据包', '数据链路层']
+
+
 def test_ocr_by_content_only(sample, monkeypatch):
     raw, path, data = sample
     assert recognized_pages(raw) == data['pages']
