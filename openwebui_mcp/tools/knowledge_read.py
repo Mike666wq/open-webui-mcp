@@ -157,7 +157,7 @@ async def grep_targets(
         async with sem:
             try:
                 doc = await extract_document(
-                    client, t["file_id"], filename=t.get("filename"), size=t.get("size")
+                    client, t["file_id"], filename=t.get("filename"), size=t.get("size"), knowledge_id=t.get("knowledge_id")
                 )
                 return t, doc, None
             except Exception as exc:  # keep going; report per-file failure
@@ -233,6 +233,10 @@ def register(mcp, client) -> None:
         overlap: Annotated[
             int, Field(description="Character overlap between consecutive chunks (default 100).")
         ] = 100,
+        knowledge_id: Annotated[
+            str | None,
+            Field(description="Optional knowledge base id. When present (or inferable from file metadata), Markdown is read from the authoritative document API (original text + opaque version)."),
+        ] = None,
     ) -> dict[str, Any]:
         """Read a file (knowledge base or file store) as sequential text chunks with positions.
 
@@ -248,7 +252,7 @@ def register(mcp, client) -> None:
         limit_chunk = max(1, min(int(limit_chunk), 50))
         chunk_size = max(200, min(int(chunk_size), 4000))
         overlap = max(0, min(int(overlap), chunk_size - 1))
-        doc = await extract_document(client, file_id)
+        doc = await extract_document(client, file_id, knowledge_id=knowledge_id)
         spans = chunk_spans(doc.total_length, chunk_size, overlap)
         selected = spans[offset_chunk:offset_chunk + limit_chunk]
         items = [
@@ -420,7 +424,7 @@ def register(mcp, client) -> None:
             t = targets[i]
             try:
                 doc = await extract_document(
-                    client, t["file_id"], filename=t.get("filename"), size=t.get("size")
+                    client, t["file_id"], filename=t.get("filename"), size=t.get("size"), knowledge_id=t.get("knowledge_id") or knowledge_id
                 )
             except Exception as exc:
                 errors.append(

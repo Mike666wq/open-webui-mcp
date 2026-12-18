@@ -6,20 +6,20 @@
 通过 **MCP（Streamable HTTP）** 暴露给外部 AI agent（Alma / Claude Code / Codex 等），相当于给精简镜像
 挂上一个「外挂的数据库 + 操作台」。每个实体返回里都带 open-webui UI 的可访问 URL，agent 给出链接即可直接点开查看。
 
-- **57 个工具**，按 7 组注册：知识库、**在线编辑**、文件与回收站、笔记、录音/转写、模型与服务、综合搜索/一键入库/总览；**纯远程零本地依赖**（没有 `path` 参数，上传 / 音频全部内联 base64）
+- **65 个工具**，按 8 组注册：知识库、**统一文档/附件/版本/健康检查**、**在线编辑**、文件与回收站、笔记、录音/转写、模型与服务、综合搜索/一键入库/总览；**纯远程零本地依赖**（没有 `path` 参数，上传 / 音频全部内联 base64）
 - **在线原地编辑**：`edit_knowledge_file`（精确替换）/ `insert_knowledge_content`（标题或锚点前后插入）/ `replace_knowledge_file`（全文）/ `batch_edit_knowledge_files` / `diff_knowledge_file`（预览差异）/ `restore_knowledge_file`（历史恢复）+ 版本查询（`list_knowledge_file_versions` / `get_knowledge_file_version`）；保留文件 id / 名称 / 目录 / 关联，读取带 `version`，`expected_version` 防并发覆盖、`request_id` 防超时重试重复插入，历史持久化在服务端 state 目录
 - **当笔记用也顺手**：`search_everywhere` 一次搜笔记 + 知识库 + 录音，`capture` / `capture_url` / `capture_audio` 一句话入库（文本 / 网页 / 语音转写），`list_recent` 看最近记了什么，`get_overview` 看全局总览
 - **在线查看 / 检索**：分段读（offset/limit）、批量读（游标 + 字符预算）、chunk 分页、服务端关键词 / 正则 grep；pptx（按幻灯片）/ docx / pdf（按页）在服务端抽取文本，不把整份二进制丢回调用方
 - **无状态 Streamable HTTP**（FastMCP，`/mcp`），`Authorization: Bearer` 鉴权，拒绝浏览器 `Origin`
 - 纯 Python 3.11+，依赖 `mcp`、`httpx`、`uvicorn`、`pypdf`
-- 单测 65 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token，含在线编辑全链路）
+- 单测 74 个，全部用 `httpx.MockTransport` mock HTTP，不碰真实实例；`scripts/remote_smoke.py` 是纯远程端到端冒烟（只用 URL + token，含在线编辑全链路）
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
 | [docs/CONNECT-AGENTS.md](docs/CONNECT-AGENTS.md) | **接你的 agent 一页纸**：Claude Code / Codex / Cursor / Cline / 通用 JSON-RPC / magpie hub |
-| [docs/TOOLS.md](docs/TOOLS.md) | 57 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
+| [docs/TOOLS.md](docs/TOOLS.md) | 65 个工具逐个说明：参数表、返回值、调用示例、大小上限与分页默认值 |
 | [docs/ONLINE-EDITING.md](docs/ONLINE-EDITING.md) | 在线原地编辑说明：工具、版本 / 并发 / 幂等、历史存储、后端同步补丁与限制 |
 | [docs/VERIFICATION-20261216-EDITING.md](docs/VERIFICATION-20261216-EDITING.md) | 在线编辑上线实测记录（直连 / hub、原文同步、清理） |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 工具 → open-webui HTTP API 的映射、请求链路、错误处理 |
@@ -62,12 +62,15 @@ openwebui_mcp/
   server.py         FastMCP 构建 + BearerGuard 中间件
   __main__.py       uvicorn 入口（0.0.0.0:18766，proxy_headers=False，access_log=False）
   filetext.py       服务端文本抽取（pptx/docx/pdf/纯文本）+ 短时缓存（可失效）+ 版本哈希 + chunk/行匹配工具
+  documents.py      统一文档 API 客户端（权威原文 / 乐观不透明版本 / 附件 / 版本 / 健康检查）+ Markdown 图片扫描修复
+  schemas.py        新文档工具的原生 Pydantic 输出 schema
   state.py          编辑历史持久化（SQLite：版本快照 / 事件 / 幂等操作记录）
   tools/
     common.py       redact_secrets / trim_text / decode_base64_payload
     knowledge.py    知识库 + 目录 + 检索（17 个工具）
     knowledge_read.py  分段/批量读、chunk、grep（3 个工具）
-    editing.py      在线原地编辑 / 差异预览 / 版本与恢复（8 个工具）
+    editing.py      在线原地编辑 / 差异预览 / 版本与恢复（8 个工具；优先走后端文档 API）
+    documents.py    统一文档 / 附件 / 健康检查 / 历史恢复 / 图片上传插入 / 引用修复（8 个工具）
     files.py        文件与回收站（8 个，含 rename_file / upload_file）
     notes.py        笔记（6 个）
     media.py        转写与录音任务（4 个）
@@ -77,7 +80,7 @@ deploy/open-webui-mcp.service   systemd unit（最小权限加固）
 tests/                          pytest（mock 全部 HTTP）
 ```
 
-## 工具一览（57 个）
+## 工具一览（65 个）
 
 > 完整参数表、返回值与示例见 [docs/TOOLS.md](docs/TOOLS.md)。
 
@@ -118,6 +121,23 @@ tests/                          pytest（mock 全部 HTTP）
 | `restore_knowledge_file` | 原地恢复到历史版本 |
 | `list_knowledge_file_versions` | 查询文件版本历史（可发现、分页；当前版本置顶） |
 | `get_knowledge_file_version` | 分页读取某历史版本内容 |
+
+> 详细参数、版本 / 并发 / 幂等语义和后端原文同步见 [docs/ONLINE-EDITING.md](docs/ONLINE-EDITING.md)。
+
+### 统一文档 / 附件 / 版本 / 健康检查（8）
+
+| 工具 | 作用 |
+| --- | --- |
+| `get_knowledge_document` | 读后端权威原文 + 不透明乐观 `version` + 附件解析状态 + `index_state`（正文分页、返回体受限） |
+| `get_document_attachments` | 分页查询文档图片附件：`{ref,file_id,alt,status}`（ready/missing/ambiguous/external/unavailable） |
+| `list_document_versions` | 查询后端权威版本历史（`{items:[{version,created_at}]}`，分页受限） |
+| `get_document_version` | 分页读取历史版本正文（同当前文档结构：附件/索引状态/版本） |
+| `restore_document_version` | 用乐观版本在后台原地恢复历史版本（`PUT .../versions/{version}`，409 冲突，幂等 `request_id`） |
+| `check_documents_health` | 后端文档健康检查（`{items:[{file_id,filename,issues:[{code,ref}]}],total}`，分页受限） |
+| `upload_and_insert_image` | 内联 base64 图片走 import v2（kind=image）上传并在文档锚点插入 `![alt](/api/v1/files/{id}/content)` |
+| `repair_document_references` | 按附件状态与知识库图片修复 Markdown/HTML 图片引用；跳过外链不下载，歧义可 `replacements` 指定 |
+
+> 新文档 API 约定、权限/幂等/返回体限制与图片处理见 [docs/UNIFIED-DOCUMENTS.md](docs/UNIFIED-DOCUMENTS.md)。
 
 > 详细参数、版本 / 并发 / 幂等语义和后端原文同步见 [docs/ONLINE-EDITING.md](docs/ONLINE-EDITING.md)。
 
@@ -408,7 +428,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 ```
 
 测试全部 mock HTTP（`tests/conftest.py` 用 `httpx.MockTransport` 路由假响应），覆盖配置校验、客户端错误映射、
-各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（57 个，含「无 `path` 参数、每个参数有 description」断言）冒烟；在线编辑的并发 / 超时重试 / 历史恢复也有单测。
+各组工具的请求路径与返回结构、`BearerGuard` 鉴权、MCP `tools/list`（65 个，含「无 `path` 参数、每个参数有 description」与原生 `outputSchema` 断言）冒烟；在线编辑的并发 / 超时重试 / 历史恢复也有单测。
 
 - 新增工具：在 `openwebui_mcp/tools/<group>.py` 的 `register()` 里加 `@mcp.tool()` 异步函数，
   参数用类型注解 + 默认值（FastMCP 自动生成 schema），在 docstring 里写清用途与限制；
@@ -428,7 +448,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 `open-webui-mcp` is an MCP (Streamable HTTP) server that exposes a minimal Open WebUI instance's
 retained capabilities — knowledge bases & directories, files & recycle bin, notes, audio
 transcription/recordings, model/service management, plus cross-source search (`search_everywhere`),
-one-call capture, recent activity and an overview — to AI agents. It ships 57 tools, authenticates
+one-call capture, recent activity and an overview — to AI agents. It ships 65 tools, authenticates
 callers with a Bearer token, talks to Open WebUI with an admin API key, and runs as an unprivileged
 systemd service. See [docs/TOOLS.md](docs/TOOLS.md) for the full tool reference and
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment.

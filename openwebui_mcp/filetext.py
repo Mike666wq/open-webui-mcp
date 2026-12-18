@@ -71,6 +71,10 @@ class ExtractedDoc:
     pages: list[PageSpan] = field(default_factory=list)
     source: str = "open-webui /data/content"  # where the text came from
     content_type: str | None = None
+    version_override: str | None = None
+    knowledge_id: str | None = None
+    attachments: list[dict[str, Any]] | None = None
+    index_state: Any = None
 
     @property
     def total_length(self) -> int:
@@ -84,7 +88,7 @@ class ExtractedDoc:
 
     @property
     def version(self) -> str:
-        return content_version(self.text)
+        return self.version_override or content_version(self.text)
 
     def page_spans_json(self) -> list[dict[str, Any]]:
         return [
@@ -415,6 +419,7 @@ async def extract_document(
     *,
     filename: str | None = None,
     size: int | None = None,
+    knowledge_id: str | None = None,
 ) -> ExtractedDoc:
     """Fetch a file server-side and return its extracted text (cached)."""
     # Fast path: cached entry keyed by file id + light stamp (filename/size).
@@ -453,6 +458,39 @@ async def extract_document(
     ):
         raise _binary_error(name, ctype)
     else:
+        # Knowledge-base Markdown: prefer the authoritative document endpoint
+        # (original bytes + opaque optimistic version) over the derived index text.
+        from .documents import (
+            DocumentEndpointUnavailable,
+            get_document,
+            knowledge_id_from_meta,
+        )
+
+        resolved_kid = knowledge_id or knowledge_id_from_meta(meta)
+        if resolved_kid and ext in (".md", ".markdown", ".txt"):
+            try:
+                payload = await get_document(client, resolved_kid, file_id)
+            except DocumentEndpointUnavailable:
+                payload = None
+            except Exception:
+                # Authorization and transport errors must not be hidden behind a
+                # silent fallback to stale indexed text.
+                raise
+            if payload is not None:
+                text = payload.get("content") if isinstance(payload.get("content"), str) else ""
+                return ExtractedDoc(
+                    file_id,
+                    payload.get("filename") or name,
+                    "markdown" if ext in (".md", ".markdown") else "text",
+                    text,
+                    [],
+                    "open-webui documents API",
+                    ctype,
+                    version_override=str(payload.get("version")),
+                    knowledge_id=resolved_kid,
+                    attachments=payload.get("attachments") if isinstance(payload.get("attachments"), list) else [],
+                    index_state=payload.get("index_state"),
+                )
         # Plain text-ish: prefer open-webui's extracted content, fall back to raw bytes.
         content = await _fetch_data_content(client, file_id)
         if content is not None and (
