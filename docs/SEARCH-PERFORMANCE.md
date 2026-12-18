@@ -92,14 +92,5 @@ uv run --python 3.12 --with "mcp>=1.30,<2" --with httpx --with pypdf python scri
   需 `RAG_PADDLEOCR_VL_BASE_URL` + token）、Mistral OCR（PDF）、Datalab Marker、MinerU、
   Docling、Azure Document Intelligence、Tika，以及本地 `PDFLoader(extract_images=True)`
   用 RapidOCR 识别 PDF 内嵌图片；OCR 后文本写入 `File.data.content` / 向量集合。
-- MCP `filetext.extract_document` 当前只用本地解析器：Markdown/纯文本、pptx XML、docx XML、
-  pypdf 文本层；**未接入任何 OCR 引擎**：
-  1. 扫描版 PDF（无文字层）返回 `pdf has no extractable text (it may be a scanned image without an OCR layer)`；
-  2. 图片文件（png/jpg 等）直接按 `BINARY_EXTS` 拒绝 `binary file not readable`；
-  3. 结构化文件（pptx/docx/pdf）固定读原始字节本地解析，**不会回退读取 open-webui 已生成的
-     OCR/抽取文本**（`/api/v1/files/{id}/data/content`）。因此 OCR 入库的 PDF 在语义检索里可能
-     有 chunk，但 `grep_knowledge` 关键词全文检索会跳过该文件，`read_file_content` 也无法读出 OCR 文本。
-- 建议（后续按需）：当 pypdf 抽取为空或文件类型为图片时，在用户已授权的同一 API 下回退
-  `GET /api/v1/files/{id}/data/content`（索引侧 OCR 产物），仍为空再报错；并可在响应中标记
-  `source="indexed_ocr"`。不应从 MCP 直接调用外部 OCR 服务或引入外部数据服务；OCR 引擎配置
-  可通过 `get_retrieval_config` 查看（敏感字段已脱敏）。
+- MCP 可以在 Mac 上执行 `swift scripts/ocr-pdf.swift < input.pdf > result.json` 生成离线识别稿。核对后将结果按 JSON 中的完整 SHA-256 命名，放到受限的 `$OPENWEBUI_MCP_STATE_DIR/ocr/<sha256>.json`，目录权限 0700，文件权限 0600，由服务账户读取。识别稿含私有正文，禁止提交到仓库。删除 PDF 后也要按保留策略清理对应识别稿。
+- 服务先经授权读取原件，校验哈希、格式和页数后合并文字层和识别稿，保留原页码并标记 OCR 来源。更新识别稿后重启服务清除缓存。缺少有效识别稿时使用 pypdf。此功能覆盖 MCP 的分页阅读和全文检索，原 PDF、网页向量索引均保持不变。公式、地址和命令请核对原图。

@@ -546,6 +546,13 @@ async def extract_document(
         if stamp == "|||":
             stamp = light_stamp or "?"
 
+    # Never serve stale text after a failed authorization lookup. Scope the
+    # cache to the backend identity even in multi-client processes.
+    if not meta or not prefetched_meta_is_trusted(meta):
+        stamp = None
+    if stamp is not None:
+        identity = f"{getattr(client, 'base_url', '')}:{getattr(client, 'token', id(client))}"
+        stamp = hashlib.sha256(identity.encode()).hexdigest() + ':' + stamp
     scope_kid = resolved_kid or ""
     if stamp is not None:
         cached = cache_get(file_id, stamp, knowledge_id=scope_kid)
@@ -564,8 +571,15 @@ async def extract_document(
             text, spans = extract_docx(raw)
             doc = ExtractedDoc(file_id, name, "docx", text, spans, "server docx parser", ctype)
         else:
-            text, spans = extract_pdf(raw)
-            doc = ExtractedDoc(file_id, name, "pdf", text, spans, "server pypdf parser", ctype)
+            from .ocr_sidecar import recognized_pages
+            pages = await asyncio.to_thread(recognized_pages, raw)
+            if pages is None:
+                text, spans = await asyncio.to_thread(extract_pdf, raw)
+                source = "server pypdf parser"
+            else:
+                text, spans = _join_blocks("pdf", "page", list(enumerate(pages, 1)))
+                source = "offline OCR (verify against original PDF)"
+            doc = ExtractedDoc(file_id, name, "pdf", text, spans, source, ctype)
     elif ext in BINARY_EXTS or (
         ctype and not _is_text_content_type(ctype) and ext not in TEXT_EXTS and ext not in ("", ".md")
     ):
@@ -620,8 +634,6 @@ async def extract_document(
                     raw.decode("utf-8", errors="replace"), [], "raw file download", ctype,
                 )
 
-    if not doc.text:
-        doc = ExtractedDoc(doc.file_id, doc.filename, doc.kind, "", doc.pages, doc.source, doc.content_type)
     if not lightweight_direct and stamp is not None:
         cache_put(file_id, stamp, doc, knowledge_id=scope_kid)
     return doc
