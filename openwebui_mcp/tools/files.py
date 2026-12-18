@@ -68,7 +68,9 @@ def register(mcp, client) -> None:
         Returns `version` (pass it as expected_version to edit_knowledge_file /
         insert_knowledge_content / replace_knowledge_file / restore_knowledge_file) and
         `editable` (true for plain text / markdown; edit online directly instead of
-        downloading and re-uploading).
+        downloading and re-uploading). For pdf / pptx / docx, `source` is a safe
+        provenance marker: "ocr" for OCR-extracted PDFs or "native" for native
+        parser extraction (never includes local paths or private data).
         """
         offset = max(0, int(offset))
         if limit is None:
@@ -96,6 +98,8 @@ def register(mcp, client) -> None:
             "page": doc.page_at(offset) if offset < total else None,
             "content_url": client.ui_url(f"/api/v1/files/{file_id}/content"),
         }
+        if doc.public_source is not None:
+            out["source"] = doc.public_source
         if doc.knowledge_id:
             out["knowledge_id"] = doc.knowledge_id
         if doc.attachments is not None:
