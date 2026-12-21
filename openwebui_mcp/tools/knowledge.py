@@ -72,12 +72,18 @@ def _file_item(client, kb_id: str, item: dict[str, Any]) -> dict[str, Any]:
     meta = item.get("meta") or {}
     data = item.get("data") or {}
     file_id = item.get("id")
+    raw_index = item.get("index_state", meta.get("index_state"))
+    if isinstance(raw_index, dict):
+        index_state = raw_index.get("state") or raw_index.get("status")
+    else:
+        index_state = raw_index
     return {
         "file_id": file_id,
         "filename": item.get("filename") or meta.get("name"),
         "size": meta.get("size"),
         "content_type": meta.get("content_type"),
-        "status": meta.get("status") or data.get("status"),
+        "status": index_state or meta.get("status") or data.get("status"),
+        "index_state": index_state,
         "directory_id": item.get("directory_id"),
         "directory_path": item.get("directory_path"),
         "has_original": item.get("has_original"),
@@ -330,35 +336,54 @@ def register(mcp, client) -> None:
     @mcp.tool()
     async def reindex_knowledge(
         knowledge_id: KnowledgeId,
-        file_ids: Annotated[
-            list[str] | None,
-            Field(description="Optional subset of file ids to re-index; omit = every file in the knowledge base."),
-        ] = None,
+        file_ids: Annotated[list[str] | None, Field(description="Explicit file ids to queue. Omit only when all_files=true.")] = None,
+        all_files: Annotated[bool, Field(description="Explicitly queue every file in this knowledge base.")] = False,
     ) -> dict[str, Any]:
-        """Re-index files of one knowledge base (optionally only the given file_ids)."""
-        files = await _kb_files_all(client, knowledge_id)
-        wanted = set(file_ids) if file_ids else None
-        targets = [
-            f.get("id") for f in files if wanted is None or f.get("id") in wanted
-        ]
-        reindexed: list[str] = []
-        failed: list[dict[str, Any]] = []
-        for fid in targets:
-            try:
-                await client.post(
-                    f"/api/v1/knowledge/{knowledge_id}/file/update",
-                    json={"file_id": fid},
-                    timeout=180.0,
-                )
-                reindexed.append(fid)
-            except Exception as exc:  # keep going, report per-file failure
-                failed.append({"file_id": fid, "error": str(exc)})
-        return {
-            "knowledge_id": knowledge_id,
-            "total": len(targets),
-            "reindexed": reindexed,
-            "failed": failed,
-        }
+        """Queue an asynchronous reindex job. Explicit ids never scan the whole base.
+
+        Omit file_ids only with all_files=true. A queued response means accepted
+        work, and completion must be checked with get_reindex_status.
+        """
+        if file_ids is None and not all_files:
+            raise ValueError("all_files=true is required when file_ids is omitted")
+        if file_ids is not None and not file_ids:
+            raise ValueError("file_ids must contain at least one id when provided")
+        if file_ids is not None and all_files:
+            raise ValueError("file_ids and all_files are mutually exclusive")
+        body: dict[str, Any] = {"all_files": True} if all_files else {"file_ids": file_ids}
+        payload = await client.post(f"/api/v1/knowledge/{knowledge_id}/reindex-jobs", json=body, timeout=30.0)
+        if not isinstance(payload, dict):
+            raise ValueError("backend returned an invalid reindex job response")
+        status = str(payload.get("status") or "queued").lower()
+        if status not in {"queued", "running", "completed", "failed"}:
+            status = "queued"
+        return {"job_id": payload.get("job_id"), "knowledge_id": payload.get("knowledge_id") or knowledge_id,
+                "status": status, "total": int(payload.get("total") or 0),
+                "completed": int(payload.get("completed") or 0), "failed": int(payload.get("failed") or 0)}
+
+    @mcp.tool()
+    async def get_reindex_status(knowledge_id: KnowledgeId, job_id: Annotated[str, Field(description="Reindex job id returned by reindex_knowledge.")]) -> dict[str, Any]:
+        """Read asynchronous reindex progress without claiming queued work completed."""
+        payload = await client.get(f"/api/v1/knowledge/{knowledge_id}/reindex-jobs/{job_id}", timeout=15.0)
+        if not isinstance(payload, dict):
+            raise ValueError("backend returned an invalid reindex status response")
+        status = str(payload.get("status") or "queued").lower()
+        if status not in {"queued", "running", "completed", "failed"}:
+            status = "failed"
+        return {"job_id": payload.get("job_id") or job_id, "knowledge_id": payload.get("knowledge_id") or knowledge_id,
+                "status": status, "total": int(payload.get("total") or 0),
+                "completed": int(payload.get("completed") or 0), "failed": int(payload.get("failed") or 0)}
+
+    @mcp.tool()
+    async def get_knowledge_file_index_status(knowledge_id: KnowledgeId, file_id: Annotated[str, Field(description="File id inside the knowledge base.")]) -> dict[str, Any]:
+        """Read lightweight file indexing status without fetching document content."""
+        payload = await client.get(f"/api/v1/knowledge/{knowledge_id}/files/{file_id}/index-status", timeout=15.0)
+        if not isinstance(payload, dict):
+            raise ValueError("backend returned an invalid index status response")
+        state = payload.get("index_state", payload.get("status", payload.get("state")))
+        if isinstance(state, dict):
+            state = state.get("state") or state.get("status")
+        return {"knowledge_id": knowledge_id, "file_id": file_id, "index_state": state, **payload}
 
     @mcp.tool()
     async def list_knowledge_files(

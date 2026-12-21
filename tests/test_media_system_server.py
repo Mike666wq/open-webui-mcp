@@ -219,6 +219,8 @@ def test_server_auth_and_tools_list():
             "update_knowledge",
             "delete_knowledge",
             "reindex_knowledge",
+            "get_reindex_status",
+            "get_knowledge_file_index_status",
             "list_knowledge_files",
             "add_file_to_knowledge",
             "upload_file_to_knowledge",

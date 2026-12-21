@@ -230,18 +230,46 @@ async def test_directories_and_move_files():
     assert paths == {"d0": "rootdir", "d1": "rootdir/sub"}
 
 
-async def test_reindex_knowledge_only_given_kb():
+async def test_reindex_knowledge_posts_explicit_job_without_scanning():
     def handler(rec):
-        if rec.method == "GET" and rec.path == "/api/v1/knowledge/k1/files":
-            return json_resp({"items": [{"id": "f1"}, {"id": "f2"}], "total": 2})
-        if rec.method == "POST" and rec.path == "/api/v1/knowledge/k1/file/update":
-            return json_resp({"id": "k1"})
-        raise AssertionError((rec.method, rec.path))
+        assert rec.method == "POST" and rec.path == "/api/v1/knowledge/k1/reindex-jobs"
+        assert rec.json == {"file_ids": ["f2"]}
+        return json_resp({"job_id": "j1", "knowledge_id": "k1", "status": "queued", "total": 1, "completed": 0, "failed": 0}, status=202)
 
     tools, router, _ = make_env(handler)
     res = await tools["reindex_knowledge"]("k1", file_ids=["f2"])
-    assert res["total"] == 1 and res["reindexed"] == ["f2"]
-    assert router.calls[1].json == {"file_id": "f2"}
+    assert res == {"job_id": "j1", "knowledge_id": "k1", "status": "queued", "total": 1, "completed": 0, "failed": 0}
+    assert len(router.calls) == 1
+
+
+async def test_reindex_rejects_empty_and_requires_explicit_all_files():
+    tools, _, _ = make_env(lambda rec: json_resp({}))
+    for kwargs in ({"file_ids": []}, {}):
+        try:
+            await tools["reindex_knowledge"]("k1", **kwargs)
+            raise AssertionError("expected ValueError")
+        except ValueError:
+            pass
+
+    def handler(rec):
+        assert rec.json == {"all_files": True}
+        return json_resp({"job_id": "j2", "status": "queued"}, status=202)
+    tools, router, _ = make_env(handler)
+    await tools["reindex_knowledge"]("k1", all_files=True)
+    assert len(router.calls) == 1
+
+
+async def test_reindex_status_and_lightweight_file_status():
+    def handler(rec):
+        if rec.path.endswith("/reindex-jobs/j1"):
+            return json_resp({"job_id": "j1", "status": "running", "total": 2, "completed": 1, "failed": 0})
+        assert rec.path.endswith("/files/f1/index-status")
+        return json_resp({"index_state": "queued", "content": "must not be read"})
+    tools, _, _ = make_env(handler)
+    status = await tools["get_reindex_status"]("k1", "j1")
+    assert status["status"] == "running" and status["completed"] == 1
+    index = await tools["get_knowledge_file_index_status"]("k1", "f1")
+    assert index["index_state"] == "queued"
 
 
 async def test_search_knowledge_maps_chunks():

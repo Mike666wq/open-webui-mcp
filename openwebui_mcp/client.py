@@ -68,18 +68,17 @@ class OpenWebUIClient:
         clean_params = None
         if params:
             clean_params = {k: v for k, v in params.items() if v is not None}
+        # Keep the bounded client default when timeout is explicitly None.
+        effective_timeout = self.timeout if timeout is None else timeout
+        if effective_timeout <= 0:
+            raise OpenWebUIError(400, "timeout must be positive", method, path)
         try:
             resp = await self._client.request(
-                method,
-                path,
-                params=clean_params,
-                json=json,
-                data=data,
-                files=files,
-                timeout=httpx.Timeout(timeout, connect=10.0) if timeout else None,
+                method, path, params=clean_params, json=json, data=data, files=files,
+                timeout=httpx.Timeout(effective_timeout, connect=min(10.0, effective_timeout)),
             )
         except httpx.TimeoutException as exc:
-            raise OpenWebUIError(408, f"timeout after {timeout or self.timeout}s", method, path) from exc
+            raise OpenWebUIError(408, f"timeout after {effective_timeout}s", method, path) from exc
         except httpx.HTTPError as exc:
             raise OpenWebUIError(502, f"connection failed: {exc}", method, path) from exc
 

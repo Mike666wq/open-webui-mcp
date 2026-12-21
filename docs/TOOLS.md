@@ -1010,3 +1010,17 @@ content, offset, length, total_length, has_more, next_offset, content_url}`。
 - 抽取结果在服务端内存缓存 10 分钟（最多 96 个文件 / 2400 万字符，按知识库作用域隔离），重复读 / grep 不重复下载解析；知识库列表自带 `updated_at`/`hash` 时跳过逐文件元数据请求，写入工具会立即失效缓存。详见 [SEARCH-PERFORMANCE.md](SEARCH-PERFORMANCE.md)。
 - `content_base64` 没有单独的 MCP 侧硬上限（请求体约为文件大小的 1.33 倍）；是否接受由 open-webui
   自身的上传限制决定，上传类调用超时 180s、转写 240s。
+
+### Asynchronous knowledge reindexing
+
+`reindex_knowledge` now queues `POST /api/v1/knowledge/{knowledge_id}/reindex-jobs`.
+When `file_ids` is supplied, those ids are sent directly and the MCP server does
+not list or scan the knowledge base. An empty list is rejected. Omitting
+`file_ids` requires `all_files=true` for an intentional whole-base job. The
+response is a job snapshot with `status`, `total`, `completed`, and `failed`.
+`queued` and `running` mean accepted/in progress. Call `get_reindex_status` to
+observe completion or failure. `get_knowledge_file_index_status` reads only the
+backend's lightweight index status endpoint and never fetches document content.
+This changes the previous synchronous per-file update behavior. `get_knowledge_document`
+continues to return document content, with `offset` and `limit` bounds, so a
+single call may require paging for long content.
