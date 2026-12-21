@@ -57,7 +57,9 @@
 | `create_knowledge` | `POST /api/v1/knowledge/create` `{name, description}` |
 | `update_knowledge` | `GET /api/v1/knowledge/{id}` → `POST /api/v1/knowledge/{id}/update` `{name, description}` |
 | `delete_knowledge` | `DELETE /api/v1/knowledge/{id}/delete?confirm_shared=`；`permanent` 时 `POST /api/v1/resources/delete` `{ids:[id], type:"knowledge", permanent:true, confirm_shared}` |
-| `reindex_knowledge` | 分页 `GET /api/v1/knowledge/{id}/files?page&limit=100` → 每文件 `POST /api/v1/knowledge/{id}/file/update` `{file_id}`（timeout 180s） |
+| `reindex_knowledge` | `POST /api/v1/knowledge/{id}/reindex-jobs`（指定文件或显式全库） |
+| `get_reindex_status` | 查询任务进度 `GET /api/v1/knowledge/{id}/reindex-jobs/{job_id}` |
+| `get_knowledge_file_index_status` | 查询单文件索引 `GET /api/v1/knowledge/{id}/files/{file_id}/index-status` |
 | `list_knowledge_files` | `GET /api/v1/knowledge/{id}/files?page&limit&query&include_content=false[&directory_id]` |
 | `add_file_to_knowledge` | `POST /api/v1/knowledge/{id}/file/add` `{file_id, directory_id, process}` → 轮询 `GET /api/v1/files/{file_id}` |
 | `upload_file_to_knowledge` | `POST /api/v1/files/?process=true&process_in_background=false`（multipart，timeout 180s）→ `POST /api/v1/knowledge/{id}/file/add` → 轮询文件 |

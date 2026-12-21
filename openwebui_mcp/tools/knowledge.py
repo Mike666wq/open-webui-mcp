@@ -336,7 +336,7 @@ def register(mcp, client) -> None:
     @mcp.tool()
     async def reindex_knowledge(
         knowledge_id: KnowledgeId,
-        file_ids: Annotated[list[str] | None, Field(description="Explicit file ids to queue. Omit only when all_files=true.")] = None,
+        file_ids: Annotated[list[str] | None, Field(description="File ids are trimmed. Empty lists and blank ids are rejected. Omit only when all_files=true.")] = None,
         all_files: Annotated[bool, Field(description="Explicitly queue every file in this knowledge base.")] = False,
     ) -> dict[str, Any]:
         """Queue an asynchronous reindex job. Explicit ids never scan the whole base.
@@ -350,6 +350,10 @@ def register(mcp, client) -> None:
             raise ValueError("file_ids must contain at least one id when provided")
         if file_ids is not None and all_files:
             raise ValueError("file_ids and all_files are mutually exclusive")
+        if file_ids is not None:
+            file_ids = [file_id.strip() for file_id in file_ids]
+            if any(not file_id for file_id in file_ids):
+                raise ValueError("file_ids must not contain empty or whitespace-only ids")
         body: dict[str, Any] = {"all_files": True} if all_files else {"file_ids": file_ids}
         payload = await client.post(f"/api/v1/knowledge/{knowledge_id}/reindex-jobs", json=body, timeout=30.0)
         if not isinstance(payload, dict):
@@ -376,14 +380,20 @@ def register(mcp, client) -> None:
 
     @mcp.tool()
     async def get_knowledge_file_index_status(knowledge_id: KnowledgeId, file_id: Annotated[str, Field(description="File id inside the knowledge base.")]) -> dict[str, Any]:
-        """Read lightweight file indexing status without fetching document content."""
+        """Read file index_state (pending, completed, failed or unknown) without fetching content."""
         payload = await client.get(f"/api/v1/knowledge/{knowledge_id}/files/{file_id}/index-status", timeout=15.0)
         if not isinstance(payload, dict):
             raise ValueError("backend returned an invalid index status response")
         state = payload.get("index_state", payload.get("status", payload.get("state")))
         if isinstance(state, dict):
             state = state.get("state") or state.get("status")
-        return {"knowledge_id": knowledge_id, "file_id": file_id, "index_state": state, **payload}
+        # Older responses may use job vocabulary for a file still awaiting completion.
+        if state in ("queued", "running"):
+            state = "pending"
+        elif state not in ("pending", "completed", "failed", "unknown"):
+            state = "unknown"
+        metadata = {k: v for k, v in payload.items() if k not in ("status", "state", "content")}
+        return {**metadata, "knowledge_id": knowledge_id, "file_id": file_id, "index_state": state}
 
     @mcp.tool()
     async def list_knowledge_files(

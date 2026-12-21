@@ -94,7 +94,9 @@ tests/                          pytest（mock 全部 HTTP）
 | `create_knowledge` | 新建知识库 |
 | `update_knowledge` | 改名 / 改描述（保留省略的字段） |
 | `delete_knowledge` | 删除（默认进回收站；`permanent=true` 立即清除） |
-| `reindex_knowledge` | 逐文件重建向量索引（可限定 `file_ids`） |
+| `reindex_knowledge` | 异步重建索引，指定 `file_ids` 或显式 `all_files=true` |
+| `get_reindex_status` | 查询任务进度 `GET /api/v1/knowledge/{id}/reindex-jobs/{job_id}` |
+| `get_knowledge_file_index_status` | 查询单文件索引 `GET /api/v1/knowledge/{id}/files/{file_id}/index-status` |
 | `list_knowledge_files` | 知识库内文件（可按目录 / 关键词过滤）+ 目录树 + breadcrumbs |
 | `add_file_to_knowledge` | 把已有 `file_id` 挂到知识库并索引，轮询等索引完成 |
 | `upload_file_to_knowledge` | 上传新文件（**内联 `content_base64`** + `filename`）并索引 |

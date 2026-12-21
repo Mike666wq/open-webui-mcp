@@ -95,14 +95,18 @@
 返回：`{id, deleted, permanent, recycle_bin, [purge]}`。
 
 ### `reindex_knowledge`
-逐文件重建某个知识库的向量索引（内部遍历全部文件，调 `POST /api/v1/knowledge/{id}/file/update`，单文件超时 180s）。
+通过 `POST /api/v1/knowledge/{knowledge_id}/reindex-jobs` 异步提交重建任务。必填 `knowledge_id`，以下范围二选一。
 
-| 参数 | 类型 | 默认 | 说明 |
-| --- | --- | --- | --- |
-| `knowledge_id` | string | — | 必填 |
-| `file_ids` | string[]? | `null` | 只重建这些文件；省略 = 全部 |
+- 指定 `file_ids` 时逐项去除首尾空白，直接提交指定文件，不扫描全库。空列表或任一项去空白后为空，整批在本地报错，不发送请求。
+- 全库重建必须显式设置 `all_files=true` 并省略 `file_ids`。`all_files` 默认为 `false`。
 
-返回：`{knowledge_id, total, reindexed: [...], failed: [{file_id, error}]}`（单文件失败不影响其余）。
+返回任务快照 `{job_id, knowledge_id, status, total, completed, failed}`。后两项为计数。
+
+### `get_reindex_status`
+传入 `knowledge_id`、`job_id` 查询同格式快照。任务 `status` 为 `queued`（已排队）、`running`（执行中）、`completed`（已完成）或 `failed`（失败）。提交成功不代表索引完成。
+
+### `get_knowledge_file_index_status`
+传入 `knowledge_id`、`file_id`，只读轻量 `index-status` 接口。文件 `index_state` 仅为 `pending`（尚未完成）、`completed`、`failed` 或 `unknown`。兼容旧响应时将 `queued` 和 `running` 归为 `pending`，缺失或无法识别的值归为 `unknown`。文件状态不能代替整批任务进度。
 
 ### `list_knowledge_files`
 列出知识库里的文件，可按目录 / 关键词过滤，附带目录树和面包屑。
@@ -1015,12 +1019,13 @@ content, offset, length, total_length, has_more, next_offset, content_url}`。
 
 `reindex_knowledge` now queues `POST /api/v1/knowledge/{knowledge_id}/reindex-jobs`.
 When `file_ids` is supplied, those ids are sent directly and the MCP server does
-not list or scan the knowledge base. An empty list is rejected. Omitting
+not list or scan the knowledge base. IDs are trimmed individually. An empty list or any blank ID rejects the entire request locally. Omitting
 `file_ids` requires `all_files=true` for an intentional whole-base job. The
 response is a job snapshot with `status`, `total`, `completed`, and `failed`.
 `queued` and `running` mean accepted/in progress. Call `get_reindex_status` to
 observe completion or failure. `get_knowledge_file_index_status` reads only the
-backend's lightweight index status endpoint and never fetches document content.
+backend's lightweight index status endpoint and never fetches document content. File `index_state` is limited to
+`pending`, `completed`, `failed`, or `unknown`.
 This changes the previous synchronous per-file update behavior. `get_knowledge_document`
 continues to return document content, with `offset` and `limit` bounds, so a
 single call may require paging for long content.

@@ -4,6 +4,7 @@ import base64
 import json
 
 import httpx
+import pytest
 
 from conftest import make_env
 
@@ -242,14 +243,27 @@ async def test_reindex_knowledge_posts_explicit_job_without_scanning():
     assert len(router.calls) == 1
 
 
+@pytest.mark.parametrize("ids", [[""], [" "], ["\t\n"], ["f1", "\u3000", "f2"], ["", "f2"]])
+async def test_reindex_rejects_blank_ids_before_request(ids):
+    tools, router, _ = make_env(lambda rec: json_resp({}))
+    with pytest.raises(ValueError, match="file_ids must not contain empty or whitespace-only ids"):
+        await tools["reindex_knowledge"]("k1", file_ids=ids)
+    assert not router.calls
+
+
+async def test_reindex_strips_each_id():
+    tools, router, _ = make_env(lambda rec: json_resp({"job_id": "j1", "status": "queued"}, status=202))
+    await tools["reindex_knowledge"]("k1", file_ids=[" f1\t", "\u3000f2\n"])
+    assert [rec.json for rec in router.calls] == [{"file_ids": ["f1", "f2"]}]
+
+
 async def test_reindex_rejects_empty_and_requires_explicit_all_files():
-    tools, _, _ = make_env(lambda rec: json_resp({}))
-    for kwargs in ({"file_ids": []}, {}):
-        try:
+    tools, router, _ = make_env(lambda rec: json_resp({}))
+    for kwargs in ({"file_ids": []}, {}, {"file_ids": ["f1"], "all_files": True},
+                   {"file_ids": [], "all_files": True}, {"file_ids": [" "], "all_files": True}):
+        with pytest.raises(ValueError, match="file_ids|all_files"):
             await tools["reindex_knowledge"]("k1", **kwargs)
-            raise AssertionError("expected ValueError")
-        except ValueError:
-            pass
+    assert not router.calls
 
     def handler(rec):
         assert rec.json == {"all_files": True}
@@ -264,12 +278,32 @@ async def test_reindex_status_and_lightweight_file_status():
         if rec.path.endswith("/reindex-jobs/j1"):
             return json_resp({"job_id": "j1", "status": "running", "total": 2, "completed": 1, "failed": 0})
         assert rec.path.endswith("/files/f1/index-status")
-        return json_resp({"index_state": "queued", "content": "must not be read"})
+        return json_resp({"index_state": "pending", "content": "must not be read"})
     tools, _, _ = make_env(handler)
     status = await tools["get_reindex_status"]("k1", "j1")
     assert status["status"] == "running" and status["completed"] == 1
     index = await tools["get_knowledge_file_index_status"]("k1", "f1")
-    assert index["index_state"] == "queued"
+    assert index == {"knowledge_id": "k1", "file_id": "f1", "index_state": "pending"}
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    ({"index_state": value}, value) for value in ("pending", "completed", "failed", "unknown")
+] + [
+    ({"index_state": "queued"}, "pending"),
+    ({"status": "running"}, "pending"),
+    ({"state": "failed"}, "failed"),
+    ({"index_state": {"state": "completed"}}, "completed"),
+    ({"index_state": "unexpected", "status": "completed"}, "unknown"),
+    ({"index_state": []}, "unknown"),
+    ({}, "unknown"),
+])
+async def test_file_index_status_contract(payload, expected):
+    tools, router, _ = make_env(lambda rec: json_resp(payload))
+    result = await tools["get_knowledge_file_index_status"]("k1", "f1")
+    assert result == {"knowledge_id": "k1", "file_id": "f1", "index_state": expected}
+    assert [(rec.method, rec.path) for rec in router.calls] == [
+        ("GET", "/api/v1/knowledge/k1/files/f1/index-status")
+    ]
 
 
 async def test_search_knowledge_maps_chunks():
