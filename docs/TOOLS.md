@@ -103,10 +103,10 @@
 返回任务快照 `{job_id, knowledge_id, status, total, completed, failed}`。后两项为计数。
 
 ### `get_reindex_status`
-传入 `knowledge_id`、`job_id` 查询同格式快照。任务 `status` 为 `queued`（已排队）、`running`（执行中）、`completed`（已完成）或 `failed`（失败）。提交成功不代表索引完成。
+传入 `knowledge_id`、`job_id` 查询同格式快照。任务 `status` 为 `queued`（已排队）、`running`（执行中）、`completed`（已完成）或 `failed`（失败）。提交成功不代表索引完成。提交或查询响应若缺少 `status`，或值为 `null`、`pending`、`unknown` 等非任务状态，工具返回 `UNSUPPORTED_JOB_STATUS` 错误。停止轮询并检查后端版本，避免重复提交已受理的任务。
 
 ### `get_knowledge_file_index_status`
-传入 `knowledge_id`、`file_id`，只读轻量 `index-status` 接口。文件 `index_state` 仅为 `pending`（尚未完成）、`completed`、`failed` 或 `unknown`。兼容旧响应时将 `queued` 和 `running` 归为 `pending`，缺失或无法识别的值归为 `unknown`。文件状态不能代替整批任务进度。
+传入 `knowledge_id`、`file_id`，只读轻量 `index-status` 接口，返回 `{knowledge_id, file_id, status, index_state}`。`status` 保留当前版本最新活动任务状态，即使文件仍显示上次的终态。无活动任务时后端回退到文件终态，未跟踪的 `pending` 或 `unknown` 对应 `status=null`。旧响应没有合法任务状态时 MCP 也返回 `status=null`。文件 `index_state` 仅为 `pending`（尚未完成）、`completed`、`failed` 或 `unknown`。兼容旧响应时将 `queued` 和 `running` 归为 `pending`，缺失或无法识别的值归为 `unknown`。文件状态不能代替整批任务进度。
 
 ### `list_knowledge_files`
 列出知识库里的文件，可按目录 / 关键词过滤，附带目录树和面包屑。
@@ -1025,7 +1025,7 @@ response is a job snapshot with `status`, `total`, `completed`, and `failed`.
 `queued` and `running` mean accepted/in progress. Call `get_reindex_status` to
 observe completion or failure. `get_knowledge_file_index_status` reads only the
 backend's lightweight index status endpoint and never fetches document content. File `index_state` is limited to
-`pending`, `completed`, `failed`, or `unknown`.
+`pending`, `completed`, `failed`, or `unknown`. The independent file `status` is nullable. Job submission and progress require a valid task state. Stop polling on `UNSUPPORTED_JOB_STATUS`.
 This changes the previous synchronous per-file update behavior. `get_knowledge_document`
 continues to return document content, with `offset` and `limit` bounds, so a
 single call may require paging for long content.

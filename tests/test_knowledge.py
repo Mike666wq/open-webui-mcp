@@ -283,7 +283,29 @@ async def test_reindex_status_and_lightweight_file_status():
     status = await tools["get_reindex_status"]("k1", "j1")
     assert status["status"] == "running" and status["completed"] == 1
     index = await tools["get_knowledge_file_index_status"]("k1", "f1")
-    assert index == {"knowledge_id": "k1", "file_id": "f1", "index_state": "pending"}
+    assert index == {"knowledge_id": "k1", "file_id": "f1", "status": None, "index_state": "pending"}
+
+
+@pytest.mark.parametrize("payload", [{}, {"status": None}, {"status": "pending"}, {"status": "unknown"}])
+@pytest.mark.parametrize("submit", [False, True])
+async def test_unsupported_job_status_stops_after_one_request(payload, submit):
+    tools, router, _ = make_env(lambda rec: json_resp({"job_id": "j1", **payload}))
+    with pytest.raises(ValueError, match="^UNSUPPORTED_JOB_STATUS"):
+        if submit:
+            await tools["reindex_knowledge"]("k1", file_ids=["f1"])
+        else:
+            await tools["get_reindex_status"]("k1", "j1")
+    assert len(router.calls) == 1
+
+
+@pytest.mark.parametrize(("status", "state"), [
+    ("queued", "completed"), ("running", "failed"), ("completed", "completed"),
+    ("failed", "failed"), (None, "unknown"), (None, "pending"),
+])
+async def test_file_status_preserves_backend_contract(status, state):
+    payload = {"knowledge_id": "k1", "file_id": "f1", "status": status, "index_state": state}
+    tools, _, _ = make_env(lambda rec: json_resp(payload))
+    assert await tools["get_knowledge_file_index_status"]("k1", "f1") == payload
 
 
 @pytest.mark.parametrize(("payload", "expected"), [
@@ -300,7 +322,7 @@ async def test_reindex_status_and_lightweight_file_status():
 async def test_file_index_status_contract(payload, expected):
     tools, router, _ = make_env(lambda rec: json_resp(payload))
     result = await tools["get_knowledge_file_index_status"]("k1", "f1")
-    assert result == {"knowledge_id": "k1", "file_id": "f1", "index_state": expected}
+    assert result == {"knowledge_id": "k1", "file_id": "f1", "status": payload.get("status"), "index_state": expected}
     assert [(rec.method, rec.path) for rec in router.calls] == [
         ("GET", "/api/v1/knowledge/k1/files/f1/index-status")
     ]

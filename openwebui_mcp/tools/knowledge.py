@@ -11,6 +11,18 @@ from pydantic import Field
 
 from .common import decode_base64_payload, trim_text
 
+_JOB_STATES = ("queued", "running", "completed", "failed")
+
+
+def _job_status(payload: dict[str, Any]) -> str:
+    status = str(payload.get("status") or "").lower()
+    if status not in _JOB_STATES:
+        raise ValueError(
+            "UNSUPPORTED_JOB_STATUS: missing or invalid backend task status. Stop polling and check backend compatibility."
+        )
+    return status
+
+
 KnowledgeId = Annotated[str, Field(description="Knowledge base id (from list_knowledge_bases).")]
 DirectoryId = Annotated[
     str | None,
@@ -358,9 +370,7 @@ def register(mcp, client) -> None:
         payload = await client.post(f"/api/v1/knowledge/{knowledge_id}/reindex-jobs", json=body, timeout=30.0)
         if not isinstance(payload, dict):
             raise ValueError("backend returned an invalid reindex job response")
-        status = str(payload.get("status") or "queued").lower()
-        if status not in {"queued", "running", "completed", "failed"}:
-            status = "queued"
+        status = _job_status(payload)
         return {"job_id": payload.get("job_id"), "knowledge_id": payload.get("knowledge_id") or knowledge_id,
                 "status": status, "total": int(payload.get("total") or 0),
                 "completed": int(payload.get("completed") or 0), "failed": int(payload.get("failed") or 0)}
@@ -371,16 +381,14 @@ def register(mcp, client) -> None:
         payload = await client.get(f"/api/v1/knowledge/{knowledge_id}/reindex-jobs/{job_id}", timeout=15.0)
         if not isinstance(payload, dict):
             raise ValueError("backend returned an invalid reindex status response")
-        status = str(payload.get("status") or "queued").lower()
-        if status not in {"queued", "running", "completed", "failed"}:
-            status = "failed"
+        status = _job_status(payload)
         return {"job_id": payload.get("job_id") or job_id, "knowledge_id": payload.get("knowledge_id") or knowledge_id,
                 "status": status, "total": int(payload.get("total") or 0),
                 "completed": int(payload.get("completed") or 0), "failed": int(payload.get("failed") or 0)}
 
     @mcp.tool()
     async def get_knowledge_file_index_status(knowledge_id: KnowledgeId, file_id: Annotated[str, Field(description="File id inside the knowledge base.")]) -> dict[str, Any]:
-        """Read file index_state (pending, completed, failed or unknown) without fetching content."""
+        """Read nullable task status and independent file index_state without fetching content."""
         payload = await client.get(f"/api/v1/knowledge/{knowledge_id}/files/{file_id}/index-status", timeout=15.0)
         if not isinstance(payload, dict):
             raise ValueError("backend returned an invalid index status response")
@@ -392,8 +400,13 @@ def register(mcp, client) -> None:
             state = "pending"
         elif state not in ("pending", "completed", "failed", "unknown"):
             state = "unknown"
-        metadata = {k: v for k, v in payload.items() if k not in ("status", "state", "content")}
-        return {**metadata, "knowledge_id": knowledge_id, "file_id": file_id, "index_state": state}
+        status = payload.get("status")
+        return {
+            "knowledge_id": knowledge_id,
+            "file_id": file_id,
+            "status": status if status in _JOB_STATES else None,
+            "index_state": state,
+        }
 
     @mcp.tool()
     async def list_knowledge_files(
